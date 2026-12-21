@@ -1,0 +1,618 @@
+"""多用户审片 API。任务、规则快照和操作记录由 SQLite 持久化。"""
+
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import sqlite3
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, Form, HTTPException, Request, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from . import engine
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = Path(os.getenv("FG_DATA", ROOT / "data")).resolve()
+SITE = os.getenv("FG_ORIGIN", "").rstrip("/")
+ORIGINS = [SITE] if SITE else ["http://127.0.0.1:5173", "http://localhost:5173"]
+SESSIONS = {}
+ATTEMPTS = {}
+ADMIN = "审核管理员"
+
+lock = threading.RLock()
+workers = ThreadPoolExecutor(1)
+TOKEN = secrets.token_urlsafe(24)
+LIMIT = 500 * 1024**2
+
+
+@contextmanager
+def db():
+    with lock:
+        con = sqlite3.connect(DATA / "reviews.sqlite", timeout=15)
+        try:
+            with con:
+                yield con
+        finally:
+            con.close()
+
+
+def now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def dump(obj):
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False)
+
+
+def read(con, tid):
+    row = con.execute("SELECT body FROM tasks WHERE id=?", (tid,)).fetchone()
+    if not row:
+        raise HTTPException(404, "未找到该任务")
+    return json.loads(row[0])
+
+
+def save(con, t, action="", actor="系统"):
+    if action:
+        t["events"].append(dict(time=now(), actor=actor, action=action))
+    t["version"] += 1
+    con.execute("INSERT OR REPLACE INTO tasks VALUES(?,?)", (t["id"], dump(t)))
+
+
+def current_rules(con):
+    return json.loads(
+        con.execute('SELECT val FROM settings WHERE name="rules"').fetchone()[0]
+    )
+
+
+def base(tid, title, kind, mode, active):
+    return dict(
+        id=tid,
+        title=title,
+        kind=kind,
+        mode=mode,
+        created=now(),
+        status="排队中",
+        stage="正在排队",
+        percent=0,
+        events=[],
+        info={},
+        risks=[],
+        texts=[],
+        warnings=[],
+        version=0,
+        rules=active,
+    )
+
+
+def process(tid):
+    def progress(percent, stage):
+        with db() as con:
+            t = read(con, tid)
+            t.update(status="初筛中", percent=percent, stage=stage)
+            save(con, t)
+
+    try:
+        with db() as con:
+            t = read(con, tid)
+        result = engine.analyze(DATA / tid, t, progress)
+        with db() as con:
+            t = read(con, tid)
+            t.update(**result, status="待复核", percent=100, stage="初筛完成")
+            save(con, t, f"完成初筛，标记 {len(t['risks'])} 个疑点")
+    except Exception as e:
+        msg = (
+            str(e)
+            if type(e) is ValueError
+            and str(e).startswith(("无法", "支持", "视频", "没有"))
+            else "处理异常，请检查视频编码、时长及本机剩余空间。"
+        )
+        with db() as con:
+            t = read(con, tid)
+            t.update(status="失败", stage=msg)
+            save(con, t, msg)
+
+
+def initialize():
+    DATA.mkdir(parents=True, exist_ok=True)
+    with db() as con:
+        con.executescript(
+            "CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,body TEXT);"
+            "CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY,val TEXT);"
+        )
+        con.execute(
+            'INSERT OR IGNORE INTO settings VALUES("rules",?)', (dump(engine.rules()),)
+        )
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS members(name TEXT PRIMARY KEY,role TEXT, salt TEXT, password TEXT)"
+        )
+        if not con.execute("SELECT 1 FROM members").fetchone() and os.getenv(
+            "FG_ADMIN_PASSWORD"
+        ):
+            register(con, ADMIN, "管理员", os.environ["FG_ADMIN_PASSWORD"])
+        if SITE and not con.execute("SELECT 1 FROM members").fetchone():
+            raise RuntimeError("团队部署需设置 FG_ADMIN_PASSWORD 初始化管理员。")
+        for row in con.execute("SELECT body FROM tasks").fetchall():
+            t = json.loads(row[0])
+            if t["status"] in ("初筛中", "排队中"):
+                t.update(status="失败", stage="上次运行已中断，请重新初筛。")
+                save(con, t, t["stage"])
+
+
+@asynccontextmanager
+async def lifespan(app):
+    initialize()
+    yield
+
+
+app = FastAPI(title="帧鉴 · 审核 API", version="1.0.0", lifespan=lifespan)
+from urllib.parse import urlparse
+
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=["localhost", "127.0.0.1", "testserver"]
+    + ([urlparse(SITE).hostname] if SITE else []),
+)
+
+
+@app.middleware("http")
+async def local_only(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if (
+        origin
+        and origin not in ORIGINS
+        and origin not in ("http://127.0.0.1:8877", "http://localhost:8877")
+    ):
+        return JSONResponse({"detail": "来源受限"}, 403)
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if origin not in ORIGINS or not secrets.compare_digest(
+            request.headers.get("x-fg-token", ""), TOKEN
+        ):
+            return JSONResponse({"detail": "会话已更新，请刷新页面"}, 403)
+        if int(request.headers.get("content-length", "0")) > LIMIT + 2 * 1024**2:
+            return JSONResponse({"detail": "文件超过大小限制"}, 413)
+    profile = identity(request)
+    path = request.url.path
+    request.state.profile = profile
+    if path not in ("/api/status", "/api/login") and path.startswith("/api/"):
+        if not profile:
+            return JSONResponse({"detail": "登录已失效，请重新登录"}, 401)
+        admin = profile["role"] == "管理员"
+        if not admin and (
+            path.startswith("/api/members")
+            or request.method == "DELETE"
+            or (path.startswith("/api/rules") and request.method != "GET")
+        ):
+            return JSONResponse({"detail": "需要管理员权限"}, 403)
+        if profile["role"] == "编辑" and request.method == "PATCH":
+            return JSONResponse({"detail": "请由审核员提交复核决定"}, 403)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "X-FG-Token", "Range"],
+)
+
+
+@app.get("/api/status")
+def status(request: Request):
+    return dict(
+        configured=bool(engine.key()),
+        model=engine.MODEL,
+        token=TOKEN,
+        user=request.state.profile,
+        kinds=list(engine.GUIDES),
+        team=team(),
+    )
+
+
+def team():
+    with db() as con:
+        return bool(con.execute("SELECT 1 FROM members").fetchone())
+
+
+def identity(req):
+    if not team():
+        return {"name": ADMIN, "role": "管理员"}
+    value = SESSIONS.get(req.cookies.get("fg_session"))
+    if value and value[1] > time.time():
+        with db() as con:
+            row = con.execute(
+                "SELECT role FROM members WHERE name=?", (value[0],)
+            ).fetchone()
+            if row:
+                return {"name": value[0], "role": row[0]}
+
+
+def secret(password, salt):
+    return hashlib.scrypt(
+        password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1
+    ).hex()
+
+
+def register(con, name, role, password):
+    salt = secrets.token_hex(20)
+    if len(password) < 10:
+        raise HTTPException(400, "密码至少需要 10 位")
+    try:
+        con.execute(
+            "INSERT INTO members VALUES(?,?,?,?)",
+            (name, role, salt, secret(password, salt)),
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "成员已存在") from None
+
+
+class Credentials(BaseModel):
+    name: str = Field(min_length=1, max_length=24)
+    password: str = Field(min_length=1, max_length=128)
+    role: Literal["审核员", "编辑"] = "审核员"
+
+
+def session(response, name):
+    token = secrets.token_urlsafe(32)
+    SESSIONS[token] = (name, time.time() + 8 * 3600)
+    response.set_cookie(
+        "fg_session",
+        token,
+        httponly=True,
+        secure=SITE.startswith("https:"),
+        samesite="strict",
+        max_age=28800,
+        path="/api",
+    )
+
+
+@app.post("/api/login")
+def login(c: Credentials, response: Response, request: Request):
+    host = request.client.host
+    recent = [t for t in ATTEMPTS.get(host, []) if t > time.time() - 60]
+    if len(recent) > 10:
+        raise HTTPException(429, "请一分钟后再试")
+    ATTEMPTS[host] = recent + [time.time()]
+    with db() as con:
+        row = con.execute(
+            "SELECT salt,password FROM members WHERE name=?", (c.name,)
+        ).fetchone()
+    if not row or not secrets.compare_digest(row[1], secret(c.password, row[0])):
+        raise HTTPException(401, "用户名或密码有误")
+    session(response, c.name)
+    ATTEMPTS.pop(host, None)
+    return {"ok": True}
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response):
+    SESSIONS.pop(request.cookies.get("fg_session"), None)
+    response.delete_cookie("fg_session", path="/api")
+    return {"ok": True}
+
+
+@app.get("/api/members")
+def members():
+    with db() as con:
+        return [
+            dict(name=n, role=r)
+            for n, r in con.execute("SELECT name,role FROM members")
+        ] or [{"name": ADMIN, "role": "管理员"}]
+
+
+@app.post("/api/members")
+def create_member(c: Credentials, response: Response):
+    with db() as con:
+        if not team():
+            register(con, ADMIN, "管理员", c.password)
+            session(response, ADMIN)
+        else:
+            if not c.name.strip() or "/" in c.name:
+                raise HTTPException(400, "请填写有效姓名")
+            register(con, c.name.strip(), c.role, c.password)
+    return members()
+
+
+@app.delete("/api/members/{name}")
+def remove_member(name: str):
+    with db() as con:
+        con.execute("DELETE FROM members WHERE name=? AND role!=?", (name, "管理员"))
+        for k, v in list(SESSIONS.items()):
+            if v[0] == name:
+                SESSIONS.pop(k, None)
+    return members()
+
+
+class Question(BaseModel):
+    question: str = Field(min_length=1, max_length=400)
+
+
+@app.post("/api/tasks/{tid}/ask")
+def ask(tid: str, q: Question):
+    t = detail(tid)
+    if not t["info"]:
+        raise HTTPException(400, "分析尚未完成")
+    try:
+        answer = engine.consult(t, q.question)
+        if answer:
+            return {"answer": answer}
+    except (RuntimeError, KeyError, ValueError, IndexError, AttributeError):
+        pass
+    raise HTTPException(502, "助手暂时不可用，请稍后重试。")
+
+
+@app.get("/api/tasks")
+def listing():
+    with db() as con:
+        tasks = [
+            json.loads(x[0])
+            for x in con.execute("SELECT body FROM tasks ORDER BY rowid DESC")
+        ]
+    return [
+        dict(
+            {
+                k: t[k]
+                for k in [
+                    "id",
+                    "title",
+                    "created",
+                    "kind",
+                    "status",
+                    "stage",
+                    "mode",
+                    "percent",
+                ]
+            },
+            duration=t["info"].get("duration", 0),
+            total=len(t["risks"]),
+            report=t.get("report"),
+            high=sum(r["level"] == "高" for r in t["risks"]),
+            escalated=t.get("escalated", False),
+            done=sum(r["decision"] != "待复核" for r in t["risks"]),
+        )
+        for t in sorted(tasks, key=lambda t: t["created"], reverse=True)
+    ]
+
+
+@app.get("/api/tasks/{tid}")
+def detail(tid: str):
+    with db() as con:
+        return read(con, tid)
+
+
+@app.get("/api/media/{tid}/{name}")
+def media(tid: str, name: str):
+    import re
+
+    if not re.fullmatch("[0-9a-f]{32}", tid) or not re.fullmatch(
+        r"video\.mp4|f\d\d\.jpg", name
+    ):
+        raise HTTPException(404, "媒体路径无效")
+    path = DATA / tid / name
+    if not path.is_file():
+        raise HTTPException(404, "未找到媒体")
+    return FileResponse(path)
+
+
+def queue(tid, title, kind, mode, subs, actor, parent=None):
+    with db() as con:
+        t = base(tid, title.strip() or "未命名素材", kind, mode, current_rules(con))
+        t.update(subtitles=subs, parent=parent)
+        save(con, t, "从原任务重新初筛" if parent else "上传视频，创建初筛任务", actor)
+    workers.submit(process, tid)
+    return t
+
+
+@app.post("/api/tasks", status_code=202)
+def create(
+    request: Request,
+    file: UploadFile,
+    title: str = Form(max_length=100),
+    kind: str = Form(max_length=24),
+    mode: Literal["cloud"] = Form("cloud"),
+    subtitles: str = Form("", max_length=120000),
+):
+    if not engine.key():
+        raise HTTPException(503, "请在后端配置 DeepSeek 密钥并重新启动。")
+    if kind not in engine.GUIDES:
+        raise HTTPException(400, "未知节目类型")
+    if not file.size or file.size > LIMIT:
+        raise HTTPException(400, "请上传小于 500 MB 的有效视频。")
+    tid = uuid.uuid4().hex
+    folder = DATA / tid
+    folder.mkdir()
+    try:
+        with (folder / "source").open("wb") as out:
+            shutil.copyfileobj(file.file, out, 1024**2)
+        info, _ = engine.probe(folder / "source")
+        engine.subtitles(subtitles, info["duration"])
+    except Exception as e:
+        shutil.rmtree(folder)
+        raise HTTPException(
+            400, str(e) if isinstance(e, ValueError) else "视频读取失败。"
+        ) from None
+    return queue(tid, title, kind, mode, subtitles, request.state.profile["name"])
+
+
+@app.post("/api/tasks/{tid}/retry")
+def retry(tid: str, request: Request):
+    mode = "cloud"
+    if not engine.key():
+        raise HTTPException(503, "请先配置 DeepSeek 密钥。")
+    uid = uuid.uuid4().hex
+    with db() as con:
+        parent = read(con, tid)
+        source = DATA / tid / "source"
+        (DATA / uid).mkdir()
+        try:
+            os.link(source, DATA / uid / "source")
+        except OSError:
+            shutil.copyfile(source, DATA / uid / "source")
+        return queue(
+            uid,
+            parent["title"],
+            parent["kind"],
+            mode,
+            parent["subtitles"],
+            request.state.profile["name"],
+            tid,
+        )
+
+
+class Action(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, allow_inf_nan=False)
+    version: int
+    actor: str = ""
+    action: Literal["mark", "resolve", "submit"]
+    risk: str = ""
+    decision: str = ""
+    note: str = Field(default="", max_length=600)
+    title: str = Field(default="", max_length=32)
+    level: Literal["高", "中", "低"] = "中"
+    start: float = 0
+    end: float = 0
+
+
+@app.patch("/api/tasks/{tid}")
+def change(tid: str, a: Action, request: Request):
+    a.actor = request.state.profile["name"]
+    with db() as con:
+        t = read(con, tid)
+        if t["version"] != a.version:
+            raise HTTPException(409, "任务已有更新，请刷新后重试。")
+        if t["status"] != "待复核":
+            raise HTTPException(409, "任务当前不可修改。")
+        if a.action == "mark":
+            if (
+                not 0 <= a.start < a.end <= t["info"]["duration"]
+                or not a.title
+                or not a.note
+            ):
+                raise HTTPException(400, "请完整填写风险名称与描述，并检查起止时间。")
+            r = engine.item(
+                a.start,
+                a.end,
+                "人工",
+                a.title,
+                a.level,
+                a.note,
+                "请结合原片复核。",
+                a.actor,
+            )
+            r["id"] = uuid.uuid4().hex
+            t["risks"].append(r)
+            t["risks"].sort(key=lambda x: x["start"])
+            event = f"在 {a.start:.2f} 秒添加「{a.title}」"
+        elif a.action == "resolve":
+            r = next((r for r in t["risks"] if r["id"] == a.risk), None)
+            if not r or a.decision not in ("确认风险", "排除风险", "待复核"):
+                raise HTTPException(400, "无效的复核结果。")
+            r.update(decision=a.decision, reviewer=a.actor, note=a.note, reviewed=now())
+            event = f"{r['start']:.2f} 秒「{r['title']}」{a.decision} {a.note}".strip()
+        elif a.action == "submit":
+            if any(r["decision"] == "待复核" for r in t["risks"]):
+                raise HTTPException(409, "请先复核所有风险项。")
+            if a.decision not in ("复核通过", "退回修改", "提请复审") or not a.note:
+                raise HTTPException(400, "请选择审核结论并填写意见。")
+            if a.decision == "复核通过" and t["info"].get("incomplete"):
+                raise HTTPException(409, "云端结果不完整，请提请复审或重新初筛。")
+            if a.decision == "复核通过" and any(
+                r["decision"] == "确认风险" for r in t["risks"]
+            ):
+                raise HTTPException(409, "存在已确认风险，请选择退回修改或提请复审。")
+            if a.decision == "提请复审":
+                t["escalated"] = True
+                t["escalator"] = a.actor
+                save(con, t, "提请复审 · " + a.note, a.actor)
+                return t
+            t.update(
+                report=dict(
+                    actor=a.actor, time=now(), decision=a.decision, note=a.note
+                ),
+                status="已归档",
+            )
+            event = "提交复核 · " + a.decision
+        else:
+            raise HTTPException(400, "仅可重置演示样片。")
+        save(con, t, event, a.actor)
+        return t
+
+
+@app.delete("/api/tasks/{tid}")
+def delete(tid: str):
+    with db() as con:
+        t = read(con, tid)
+        if t["status"] in ("初筛中", "排队中"):
+            raise HTTPException(409, "当前任务不能删除。")
+        try:
+            shutil.rmtree(DATA / tid)
+        except OSError:
+            raise HTTPException(409, "请关闭正在播放该素材的窗口后重试。") from None
+        con.execute("DELETE FROM tasks WHERE id=?", (tid,))
+    return {"ok": True}
+
+
+class Rule(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=24)
+    keywords: str = Field(min_length=1, max_length=180)
+    level: Literal["高", "中", "低"]
+    tip: str = Field(min_length=1, max_length=180)
+
+
+@app.get("/api/rules")
+def rule_list():
+    with db() as con:
+        return current_rules(con)
+
+
+def store_rules(con, rows):
+    con.execute('UPDATE settings SET val=? WHERE name="rules"', (dump(rows),))
+    return rows
+
+
+@app.post("/api/rules")
+def add_rule(rule: Rule):
+    with db() as con:
+        rows = current_rules(con)
+        keys = [s.strip() for s in rule.keywords.split("|") if s.strip()]
+        if not keys or len(rows) >= 60 or any(r["name"] == rule.name for r in rows):
+            raise HTTPException(400, "请输入有效关键词和未使用的名称。规则最多 60 条。")
+        data = rule.model_dump()
+        data.update(
+            id=uuid.uuid4().hex, enabled=True, builtin=False, keywords="|".join(keys)
+        )
+        return store_rules(con, rows + [data])
+
+
+@app.patch("/api/rules/{rid}")
+def toggle(rid: str, enabled: bool):
+    with db() as con:
+        rows = current_rules(con)
+        for r in rows:
+            if r["id"] == rid:
+                r["enabled"] = enabled
+        return store_rules(con, rows)
+
+
+@app.delete("/api/rules/{rid}")
+def remove_rule(rid: str):
+    with db() as con:
+        return store_rules(
+            con, [r for r in current_rules(con) if r["builtin"] or r["id"] != rid]
+        )
