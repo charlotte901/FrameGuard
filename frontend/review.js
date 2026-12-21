@@ -44,12 +44,19 @@ const logs = (t) =>
         `<div class="log"><small>${stamp(e.time)} · ${esc(e.actor)}</small><p>${esc(e.action)}</p></div>`,
     )
     .join("");
+const local = (t) => (t.info.mode || t.mode) === "local";
 function summary(t) {
   const info = t.info;
-  return `<div class="facts">${[
+  return `<div class="facts" id="facts">${[
     ["画面采样", info.frames + " 帧"],
-    ["语音转写", info.audio ? info.asr + " 段" : "无音轨"],
-    ["云端分析", info.aiBatches + " / " + info.batches + " 组"],
+    [
+      "语音转写",
+      local(t) ? "未启用" : info.audio ? info.asr + " 段" : "无音轨",
+    ],
+    [
+      "云端分析",
+      local(t) ? "本地模式" : info.aiBatches + " / " + info.batches + " 组",
+    ],
     ["疑点确认", final(t) + " 项"],
   ]
     .map(([k, v]) => `<div><small>${k}</small><b>${v}</b></div>`)
@@ -60,10 +67,74 @@ function warnings(t) {
     .map((w) => `<p class="warn">${icon("triangle-alert", 15)}${esc(w)}</p>`)
     .join("");
 }
-export function review(view, t) {
+const db = (x, unit) =>
+  x == null ? "—" : `${x.toFixed(1)}<small>${unit}</small>`;
+const judge = (ok) => (ok == null ? pill("未测") : pill(ok ? "达标" : "超标"));
+function qcGrid(t) {
+  const q = t.info.qc;
+  if (!q) return "";
+  const spans = (list, label, rule) => {
+    const first = list[0];
+    return [
+      label,
+      list.length + " 处",
+      rule,
+      pill(list.length ? "检出" : "未检出"),
+      first ? first[0] : null,
+    ];
+  };
+  const tiles = [
+    ["综合响度", db(q.loudness, "LKFS"), "目标 −24 ±2 LU", judge(q.loudnessOk)],
+    ["真峰值", db(q.truePeak, "dBTP"), "上限 −2 dBTP", judge(q.truePeakOk)],
+    ["响度范围", db(q.lra, "LU"), "节目动态参考", ""],
+    spans(q.black, "黑场", "≥ 1.5 秒"),
+    spans(q.freeze, "冻结帧", "≥ 2 秒"),
+    spans(q.silence, "静音", "≥ 5 秒，−48 dB"),
+  ];
+  return `<div class="metrics">${tiles
+    .map(
+      ([k, v, rule, state, at]) =>
+        `<${at == null ? "div" : `button data-act="jump" data-time="${at}" title="跳到 ${clock(at)}"`} class="tile"><small>${k}</small><b>${v}</b><span>${state}<small>${rule}</small></span></${at == null ? "div" : "button"}>`,
+    )
+    .join("")}</div>`;
+}
+function qcPanel(t) {
+  if (!t.info.qc) return "";
+  return `<section class="panel scope"><div class="section-title"><h2>${icon("gauge")}技术质检</h2><small>GY/T 282-2014 · ITU-R BS.1770</small></div>${qcGrid(t)}</section>`;
+}
+function aigcBody(t) {
+  const a = t.info.aigc;
+  if (!a) return "";
+  const where = a.visualChecked ? "字幕、语音和抽样画面" : "字幕和语音";
+  const implicit = a.implicit
+    ? `已检测到 · 服务提供者 ${esc(a.implicit.ContentProducer || "未填写")} · 内容编号 ${esc(a.implicit.ProduceID || "未填写")}`
+    : "原片元数据中未发现";
+  const explicit = a.explicit.length
+    ? a.explicit
+        .map(
+          ([s, e, src, text]) =>
+            `<button class="line" data-act="jump" data-time="${s}"><small>${clock(s)} – ${clock(e)}　${esc(src)}</small><p>${esc(text)}</p></button>`,
+        )
+        .join("")
+    : `<p class="muted">未在${where}中发现</p>`;
+  const note = {
+    缺少显式标识:
+      "按《人工智能生成合成内容标识办法》，播出前需在起始画面显著位置添加同时含“人工智能/AI”与“生成/合成”的提示。",
+    仅有显式标识:
+      "内容声明使用了 AI，但文件元数据没有隐式标识，传播前请核验来源并补充标识。",
+    未检测到标识: "未检测到标识不代表内容不是 AI 生成，仍需结合画面人工判断。",
+    标识齐全: "隐式与显式标识均已发现，请核对显式提示的位置与持续时间。",
+  }[a.status];
+  return `<dl class="aigc"><dt>隐式标识（文件元数据）</dt><dd>${implicit}</dd><dt>显式标识</dt><dd>${explicit}</dd></dl>${a.visualChecked ? "" : '<p class="hint">本地模式未分析画面，画面内的显式提示需人工确认。</p>'}<p class="hint">${note}</p>`;
+}
+function aigcPanel(t) {
+  if (!t.info.aigc) return "";
+  return `<section class="panel scope"><div class="section-title"><h2>${icon("tag")}AIGC 标识 ${pill(t.info.aigc.status)}</h2><small>GB 45438-2025</small></div>${aigcBody(t)}</section>`;
+}
+export function review(view, t, keep = false) {
   const info = t.info;
   const active = t.status === "待复核" || !!t.report;
-  const heading = `<div class="heading reviewhead"><div><a class="link" href="#/tasks">${icon("arrow-left", 16)}返回任务</a><h1>${esc(t.title)} ${pill(t.report?.decision || (t.escalated ? "待复审" : t.status))}</h1><p>${esc(t.kind)}　·　${stamp(t.created)}${active ? "　·　" + info.width + " × " + info.height + "　·　" + clock(info.duration) : ""}</p></div>
+  const heading = `<div class="heading reviewhead"><div><a class="link" href="#/tasks">${icon("arrow-left", 16)}返回任务</a><h1>${esc(t.title)} ${pill(t.report?.decision || (t.escalated ? "待复审" : t.status))} ${pill(t.mode === "local" ? "本地初筛" : "云端初筛")}</h1><p>${esc(t.kind)}　·　${stamp(t.created)}${active ? "　·　" + info.width + " × " + info.height + "　·　" + clock(info.duration) : ""}</p></div>
  <div class="row actions">${active ? btn("ask", "AI 助手", "sparkles") + btn("report", "审核报告", "file-text") : ""}${active || t.status === "失败" ? btn("retry", "重新初筛", "refresh-cw") : ""}</div></div>`;
   if (!active) {
     view.innerHTML =
@@ -71,9 +142,14 @@ export function review(view, t) {
       `<section class="panel progress">${icon(t.status === "失败" ? "alert-circle" : "scan-line", 48)}<h2>${esc(t.stage)}</h2><progress max="100" value="${t.percent}"></progress><p>${t.percent}% · ${t.status === "失败" ? "任务未完成，未生成审核结论。" : "任务在后台处理，可离开此页。"}</p><a class="link" href="#/tasks">查看任务列表</a></section>`;
     return;
   }
-  tab = "风险清单";
-  level = "全部";
-  chosen = (t.risks.find((r) => r.decision === "待复核") || t.risks[0])?.id;
+  const old = $("video");
+  const resume = keep && old ? { time: old.currentTime, paused: old.paused } : null;
+  if (!keep) {
+    tab = "风险清单";
+    level = "全部";
+  }
+  if (!keep || !t.risks.some((r) => r.id === chosen))
+    chosen = (t.risks.find((r) => r.decision === "待复核") || t.risks[0])?.id;
   view.innerHTML =
     heading +
     `<div class="review">
@@ -83,6 +159,7 @@ export function review(view, t) {
       <div class="timebar"><div class="section-title"><h3>风险时间轴</h3>${editable() ? btn("mark", "人工标注", "map-pin-plus") : ""}</div><div id="track"></div><div class="row between"><small>00:00:00</small><small id="playtime"></small><small>${clock(info.duration)}</small></div></div>
     </section>
     <section class="panel scope"><div class="section-title"><h2>${icon("scan-search")}分析范围</h2><small>${esc(info.model)}</small></div>${summary(t)}${warnings(t)}<p class="hint">画面为抽样分析，语音按分段定位。时间轴展示证据所在区间，提交前请通看全片。</p></section>
+    ${qcPanel(t)}${aigcPanel(t)}
     ${t.report ? `<section class="panel scope"><h2>复核结论　${pill(t.report.decision)}</h2><p>${esc(t.report.note)}</p><small>${esc(t.report.actor)} · ${stamp(t.report.time)}</small></section>` : ""}
    </div>
    <section class="panel findings"><div id="tabs"></div><div id="feed"></div><div id="resolve"></div></section>
@@ -94,6 +171,15 @@ export function review(view, t) {
       $("#marker").style.left = (v.currentTime / info.duration) * 100 + "%";
   };
   v.onerror = () => toast("视频暂时无法播放，检查服务或浏览器解码支持");
+  if (resume)
+    v.addEventListener(
+      "loadedmetadata",
+      () => {
+        v.currentTime = resume.time;
+        if (!resume.paused) v.play().catch(() => {});
+      },
+      { once: true },
+    );
   $("#track").onclick = (e) => {
     if (e.target.closest("button")) return;
     const rect = $("#track").getBoundingClientRect();
@@ -103,13 +189,15 @@ export function review(view, t) {
 }
 function draw() {
   const t = S.task;
+  const facts = $("#facts");
+  if (facts) facts.outerHTML = summary(t);
   const { duration, wave } = t.info;
   $("#track").innerHTML = `<div class="wave">${wave
     .filter((_, i) => i % 3 === 0)
     .map((x) => '<i style="height:' + Math.max(5, x) + '%"></i>')
     .join(
       "",
-    )}</div>${t.risks.map((r) => `<button data-act="locate" data-id="${r.id}" title="${esc(r.title)} · ${interval(r)}" class="band l${r.level}" style="left:${(r.start / duration) * 100}%;width:${((r.end - r.start) / duration) * 100}%"></button>`).join("")}<span id="marker" style="left:${($("video").currentTime / duration) * 100}%"></span>`;
+    )}</div>${t.risks.map((r) => `<button data-act="locate" data-id="${r.id}" title="${esc(r.title)} · ${interval(r)}" class="band l${r.level}${r.end - r.start >= duration * 0.9 ? " global" : ""}" style="left:${(r.start / duration) * 100}%;width:${((r.end - r.start) / duration) * 100}%"></button>`).join("")}<span id="marker" style="left:${($("video").currentTime / duration) * 100}%"></span>`;
   $("#tabs").innerHTML =
     `<div class="tabs">${["风险清单", "语音字幕", "操作记录"].map((x) => `<button data-act="tab" data-tab="${x}" class="${x === tab ? "active" : ""}">${x}${x === "风险清单" ? " " + t.risks.length : ""}</button>`).join("")}</div>`;
   let list = t.risks.filter((r) => level === "全部" || r.level === level);
@@ -148,7 +236,7 @@ function draw() {
               "shield-check",
             ));
   $("#resolve").innerHTML =
-    `<span>已复核 <b>${done(t)} / ${t.risks.length}</b></span>${editable() ? btn("submit", "提交复核", "clipboard-check", "primary") : btn("report", "查看报告", "file-text", "primary")}`;
+    `<span>已复核 <b>${done(t)} / ${t.risks.length}</b></span><div class="row">${ib("keys", "keyboard", "快捷键")}${editable() ? btn("submit", "提交复核", "clipboard-check", "primary") : btn("report", "查看报告", "file-text", "primary")}</div>`;
 }
 function locate(id) {
   tab = "风险清单";
@@ -174,6 +262,8 @@ function report(t) {
  <div class="row between"><small>帧鉴 FrameGuard · ${stamp(t.created)}</small>${pill(t.report?.decision || "待复核")}</div>
  <h1>${esc(t.title)}</h1><p>${esc(t.kind)}　·　${clock(t.info.duration)}　·　${esc(t.info.model)}</p>
  <small>任务编号　${t.id}</small>${summary(t)}${warnings(t)}
+ ${t.info.qc ? "<h3>技术质检（GY/T 282-2014）</h3>" + qcGrid(t) : ""}
+ ${t.info.aigc ? "<h3>AIGC 标识（GB 45438-2025）　" + pill(t.info.aigc.status) + "</h3>" + aigcBody(t) : ""}
  <h3>人工意见</h3>
  ${t.report ? `<p>${esc(t.report.note)}</p><small>${esc(t.report.actor)}　${stamp(t.report.time)}</small>` : "<p>尚未归档，本报告为草稿。</p>"}
  <h3>风险明细（${t.risks.length}）</h3>
@@ -219,6 +309,53 @@ function ask() {
     }
   };
 }
+const KEYS = [
+  ["J / K", "下一项 / 上一项风险"],
+  ["Y", "确认风险"],
+  ["N", "排除风险"],
+  ["U", "撤销为待复核"],
+  ["空格", "播放 / 暂停"],
+  ["M", "在当前时间人工标注"],
+  ["?", "显示快捷键"],
+];
+function keysHelp() {
+  modal(
+    "复核快捷键",
+    `<div class="keys">${KEYS.map(([k, v]) => `<kbd>${k}</kbd><span>${v}</span>`).join("")}</div><p class="hint">输入框内或弹窗打开时快捷键不生效。</p>`,
+  );
+}
+export function shortcut(e) {
+  if (!S.task || !$("video") || $("#modal").open) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target.closest("input, textarea, select, [contenteditable]")) return;
+  const key = e.key.toLowerCase();
+  const list = S.task.risks.filter((r) => level === "全部" || r.level === level);
+  const step = (d) => {
+    if (!list.length) return;
+    const i = list.findIndex((r) => r.id === chosen);
+    locate(list[(i + d + list.length) % list.length].id);
+  };
+  const decide = (v) => {
+    if (editable() && chosen) reviewAction("resolve-risk", { dataset: { v } });
+  };
+  const handlers = {
+    j: () => step(1),
+    k: () => step(-1),
+    y: () => decide("确认风险"),
+    n: () => decide("排除风险"),
+    u: () => decide("待复核"),
+    m: () => editable() && reviewAction("mark"),
+    "?": keysHelp,
+    " ": () => {
+      if (e.target.closest("button, video")) return false;
+      const v = $("video");
+      v.paused ? v.play().catch(() => {}) : v.pause();
+    },
+  };
+  const run = handlers[key];
+  if (!run) return;
+  if (run() !== false) e.preventDefault();
+}
 export async function reviewAction(a, b, route) {
   const t = S.task;
   if (!t) return;
@@ -250,7 +387,7 @@ export async function reviewAction(a, b, route) {
       }
       return formBox(
         choice,
-        `<label>复核意见<textarea name="note" maxlength="600" placeholder="补充核查依据或修改建议（选填）"></textarea></label>`,
+        `<label>复核意见<textarea name="note" maxlength="600" autofocus placeholder="补充核查依据或修改建议（选填），Ctrl + Enter 提交"></textarea></label>`,
         choice,
         async (data) => {
           await change({
@@ -300,6 +437,8 @@ export async function reviewAction(a, b, route) {
     }
     case "ask":
       return ask();
+    case "keys":
+      return keysHelp();
     case "suggest":
       $("#ask textarea").value = b.textContent;
       return;

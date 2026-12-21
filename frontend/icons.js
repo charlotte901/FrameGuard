@@ -59,6 +59,8 @@ export const icons = {
     '<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" />\n  <path d="M14 2v5a1 1 0 0 0 1 1h5" />\n  <path d="M8 18v-1" />\n  <path d="M12 18v-6" />\n  <path d="M16 18v-3" />',
   "log-out":
     '<path d="m16 17 5-5-5-5" />\n  <path d="M21 12H9" />\n  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />',
+  "key-round":
+    '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" />\n  <circle cx="16.5" cy="7.5" r=".5" fill="currentColor" />',
   "audio-lines":
     '<path d="M2 10v3" />\n  <path d="M6 6v11" />\n  <path d="M10 3v18" />\n  <path d="M14 8v7" />\n  <path d="M18 5v13" />\n  <path d="M22 10v3" />',
   clock: '<circle cx="12" cy="12" r="10" />\n  <path d="M12 6v6l4 2" />',
@@ -96,4 +98,18 @@ export const icons = {
     '<path d="M12 13h4" />\n  <path d="M12 18h6a2 2 0 0 1 2 2v1" />\n  <path d="M12 8h8" />\n  <path d="M12 9a4.17 4.17 0 0 1-3 4" />\n  <path d="M16 8V5a2 2 0 0 1 2-2" />\n  <path d="M6 18a4 4 0 0 1-2-7.465" />\n  <path d="M6.004 5.125a4 4 0 0 0-2.526 5.77" />\n  <path d="M6.294 6.294A3 3 0 1 1 12 5v13a4 4 0 1 1-7.967-.518" />\n  <circle cx="16" cy="13" r=".5" fill="currentColor" />\n  <circle cx="18" cy="3" r=".5" fill="currentColor" />\n  <circle cx="20" cy="21" r=".5" fill="currentColor" />\n  <circle cx="20" cy="8" r=".5" fill="currentColor" />',
   download:
     '<path d="M12 15V3" />\n  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />\n  <path d="m7 10 5 5 5-5" />',
+  "play":
+    '<polygon points="6 3 20 12 6 21 6 3" />',
+  "chart-column":
+    '<path d="M3 3v16a2 2 0 0 0 2 2h16" />\n  <path d="M18 17V9" />\n  <path d="M13 17V5" />\n  <path d="M8 17v-3" />',
+  "keyboard":
+    '<path d="M10 8h.01" />\n  <path d="M12 12h.01" />\n  <path d="M14 8h.01" />\n  <path d="M16 12h.01" />\n  <path d="M18 8h.01" />\n  <path d="M6 8h.01" />\n  <path d="M7 16h10" />\n  <path d="M8 12h.01" />\n  <rect width="20" height="16" x="2" y="4" rx="2" />',
+  "gauge":
+    '<path d="m12 14 4-4" />\n  <path d="M3.34 19a10 10 0 1 1 17.32 0" />',
+  "cloud":
+    '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />',
+  "hard-drive":
+    '<line x1="22" x2="2" y1="12" y2="12" />\n  <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />\n  <line x1="6" x2="6.01" y1="16" y2="16" />\n  <line x1="10" x2="10.01" y1="16" y2="16" />',
+  "tag":
+    '<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z" />\n  <circle cx="7.5" cy="7.5" r=".5" fill="currentColor" />',
 };

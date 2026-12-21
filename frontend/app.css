@@ -1388,3 +1388,408 @@ progress {
 #modal #toast.visible {
   display: block;
 }
+
+/* ---- 升级：演示入口、初筛模式、实时状态 ---- */
+.hero-actions {
+  margin-top: 14px;
+  flex-wrap: wrap;
+  max-width: 58%;
+}
+.hero-actions small {
+  color: #506887;
+}
+.modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 9px;
+  margin-top: -11px;
+}
+.mode {
+  position: relative;
+  font-weight: 400;
+}
+.mode input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+.mode span {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 8px;
+  align-items: center;
+  border: 1px solid #dce3ee;
+  border-radius: 10px;
+  padding: 10px 12px;
+  cursor: pointer;
+  height: 100%;
+}
+.mode span .ic {
+  color: #6d7d97;
+}
+.mode span small {
+  grid-column: 1 / -1;
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 4px;
+}
+.mode input:checked + span {
+  border-color: #5889ff;
+  background: #f3f7ff;
+  box-shadow: 0 0 0 3px #356cff10;
+}
+.mode input:checked + span .ic {
+  color: var(--blue);
+}
+.mode input:focus-visible + span {
+  outline: 2px solid #5889ff;
+  outline-offset: 2px;
+}
+.dims {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+}
+.dims span.off {
+  background: #f4f6fa;
+  color: #a5b0c2;
+  text-decoration: line-through;
+}
+.live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.live i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #b9c3d3;
+}
+.live.on i {
+  background: #13b77f;
+  box-shadow: 0 0 0 3px #13b77f22;
+}
+.live small {
+  font-size: 12px;
+}
+
+/* ---- 技术质检与 AIGC 标识 ---- */
+.scope h2 .ic {
+  margin-right: 6px;
+  vertical-align: -3px;
+  color: #3164ce;
+}
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-top: 14px;
+}
+.tile {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  background: #f5f8fd;
+  border-radius: 10px;
+  padding: 11px 12px;
+  min-width: 0;
+}
+button.tile:hover {
+  background: #edf3ff;
+}
+.tile b {
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.tile span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tile span small {
+  font-size: 12px;
+}
+.aigc {
+  margin: 14px 0 8px;
+}
+.aigc dt {
+  font-size: 13px;
+  color: var(--mute);
+  margin-top: 10px;
+}
+.aigc dd {
+  margin: 4px 0 0;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.aigc .line {
+  display: block;
+  width: 100%;
+  padding: 8px 0;
+}
+.aigc + .hint,
+.aigc ~ .hint {
+  margin-top: 6px;
+}
+.keys {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 12px 16px;
+  align-items: center;
+  margin-bottom: 16px;
+}
+.keys kbd,
+#resolve kbd {
+  justify-self: start;
+  font: 600 12px/1 inherit;
+  background: #f1f4f9;
+  border: 1px solid #dce3ee;
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  padding: 6px 9px;
+  color: #33425c;
+}
+
+/* ---- 数据看板 ---- */
+.kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--g);
+}
+.kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 18px 20px !important;
+}
+.kpi b {
+  font-size: 26px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+.kpi b small {
+  font-size: 13px;
+  font-weight: 400;
+  margin-left: 4px;
+}
+.statgrid {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr 0.9fr;
+  gap: var(--g);
+  margin-top: var(--g);
+  align-items: start;
+}
+.statgrid .section-title {
+  margin-bottom: 14px;
+}
+.statgrid .section-title.sub {
+  margin-top: 24px;
+}
+.statgrid h2 .ic {
+  margin-right: 6px;
+  vertical-align: -3px;
+  color: #3164ce;
+}
+.legend {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--mute);
+  margin-bottom: 6px;
+}
+.legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.legend i {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+.metric-row {
+  display: grid;
+  grid-template-columns: 8.5em 1fr 3.2em;
+  gap: 12px;
+  align-items: center;
+  padding: 9px 0;
+  font-size: 13px;
+}
+.metric-row.wide {
+  grid-template-columns: 10em 1fr 3.4em;
+  border-bottom: 1px solid var(--line);
+  padding: 13px 0;
+}
+.metric-row span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #415573;
+}
+.metric-row span b {
+  display: block;
+  color: var(--ink);
+}
+.metric-row > b {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.bar {
+  width: 100%;
+  height: 12px;
+  display: block;
+}
+.bar .track,
+.bar .none {
+  fill: #eef2f8;
+}
+.bar .confirmed,
+.legend .confirmed {
+  fill: #245ffc;
+  background: #245ffc;
+}
+.bar .excluded,
+.legend .excluded {
+  fill: #9fb4d9;
+  background: #9fb4d9;
+}
+.bar .pending,
+.legend .pending {
+  fill: #dfe6f2;
+  background: #dfe6f2;
+}
+.bar .high {
+  fill: #ff6b7d;
+}
+.bar .mid {
+  fill: #f0a23b;
+}
+.bar .low {
+  fill: #6f9bff;
+}
+.bar .type {
+  fill: #4f7ff7;
+}
+.counts {
+  margin: 0;
+}
+.counts dt {
+  font-size: 13px;
+  color: var(--mute);
+  margin-top: 14px;
+}
+.counts dt:first-child {
+  margin-top: 0;
+}
+.counts dd {
+  margin: 8px 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.counts dd span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+@media (max-width: 1190px) {
+  .statgrid {
+    grid-template-columns: 1fr 1fr;
+  }
+  .statgrid > :first-child {
+    grid-column: 1 / -1;
+  }
+}
+@media (max-width: 735px) {
+  .hero-actions {
+    max-width: 100%;
+  }
+  .hero-actions small {
+    display: none;
+  }
+  .statgrid,
+  .modes {
+    grid-template-columns: 1fr 1fr;
+  }
+  .statgrid > * {
+    grid-column: 1 / -1;
+  }
+  .metrics {
+    grid-template-columns: 1fr 1fr;
+  }
+  .metric-row,
+  .metric-row.wide {
+    grid-template-columns: 6.5em 1fr 3em;
+  }
+}
+@media print {
+  .metrics {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .tile {
+    border: 1px solid #ddd;
+  }
+}
+
+/* 覆盖全片的风险（响度、真峰值）画成顶部细条，避免遮住其他区间 */
+.band.global {
+  inset: 0 auto auto 0;
+  height: 6px;
+  opacity: 0.85;
+  z-index: 1;
+}
+.tile b {
+  white-space: nowrap;
+}
+.tile b small {
+  font-size: 12px;
+  font-weight: 500;
+  margin-left: 4px;
+}
+@media (min-width: 901px) {
+  /* 左栏较长时，风险清单随滚动保持可见 */
+  .findings {
+    position: sticky;
+    top: 16px;
+  }
+}
+
+/* 密钥配置弹窗 */
+.keystate {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: #415573;
+}
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-weight: 400;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #415573;
+  cursor: pointer;
+}
+.check input {
+  width: 16px;
+  height: 16px;
+  margin: 3px 0 0;
+  flex: none;
+}
+.ok {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #058765;
+  background: #e6faf2;
+  padding: 8px 10px;
+  border-radius: 7px;
+  font-size: 13px;
+}

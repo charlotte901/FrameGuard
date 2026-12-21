@@ -19,13 +19,24 @@ export const clock = (s) =>
     .join(":");
 export const size = (b) =>
   b > 1048576 ? (b / 1048576).toFixed(1) + " MB" : Math.ceil(b / 1024) + " KB";
+// 本机开发：前端静态服务（默认 5173）跨端口访问 8877 的 API；
+// 团队部署：前端与 /api 同源，由反向代理转发。
 export const API =
-  location.port === "5173"
+  ["127.0.0.1", "localhost"].includes(location.hostname) &&
+  location.port &&
+  location.port !== "8877"
     ? location.protocol + "//" + location.hostname + ":8877/api"
     : "/api";
 export const media = (id, name = "video.mp4") =>
   API + "/media/" + id + "/" + name;
-export const state = { session: {}, tasks: [], page: "", id: null, task: null };
+export const state = {
+  session: {},
+  tasks: [],
+  page: "",
+  id: null,
+  task: null,
+  live: false,
+};
 export const canReview = () => state.session.user?.role !== "编辑";
 export const admin = () => state.session.user?.role === "管理员";
 export const button = (action, label, ico = "", cls = "", attrs = "") =>
@@ -38,8 +49,13 @@ export const action = (name, ico, label, attrs = "") =>
     "round",
     `title="${label}" aria-label="${label}" ${attrs}`,
   );
+const tones = {
+  red: ["高", "退回修改", "失败", "确认风险", "超标", "缺少显式标识"],
+  amber: ["中", "待复核", "待复审", "提请复审", "仅有显式标识", "检出"],
+  green: ["已归档", "复核通过", "排除风险", "达标", "标识齐全", "未检出", "已配置"],
+};
 export const pill = (v) =>
-  `<span class="pill ${["高", "退回修改", "失败", "确认风险"].includes(v) ? "red" : ["中", "待复核", "待复审", "提请复审"].includes(v) ? "amber" : ["已归档", "复核通过", "排除风险"].includes(v) ? "green" : "blue"}">${esc(v)}${["高", "中", "低"].includes(v) ? "风险" : ""}</span>`;
+  `<span class="pill ${Object.keys(tones).find((k) => tones[k].includes(v)) || "blue"}">${esc(v)}${["高", "中", "低"].includes(v) ? "风险" : ""}</span>`;
 export const opts = (values, selected) =>
   values
     .map(
@@ -93,6 +109,13 @@ export function formBox(title, content, submit, callback) {
     button("close", "取消") +
       `<button type="submit" class="btn primary" form="formbox">${submit}</button>`,
   );
+  // Ctrl / ⌘ + Enter 在多行输入框中直接提交
+  $("#formbox").onkeydown = (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      e.currentTarget.requestSubmit($("[type=submit][form=formbox]"));
+    }
+  };
   $("#formbox").onsubmit = async (e) => {
     e.preventDefault();
     const b = e.submitter;

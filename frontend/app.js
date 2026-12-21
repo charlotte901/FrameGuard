@@ -24,13 +24,14 @@ import {
   media,
   API,
 } from "./core.js";
-import { review, reviewAction } from "./review.js";
+import { review, reviewAction, shortcut } from "./review.js";
 
 const pages = {
   home: ["审核工作台", "layout-dashboard"],
   tasks: ["审核任务", "list-video"],
   pending: ["人工复核", "scan-eye"],
   reports: ["审核报告", "file-chart-column"],
+  stats: ["数据看板", "chart-column"],
   rules: ["审核规则", "book-open-check"],
   members: ["成员管理", "users"],
   detail: ["任务详情", "file-video"],
@@ -43,7 +44,11 @@ let polling,
   sub = "",
   term = "",
   filter = "",
-  generation = 0;
+  generation = 0,
+  events = null,
+  tick = null,
+  stale = false,
+  later;
 const running = (t) => ["初筛中", "排队中"].includes(t.status);
 const label = (t) =>
   t.status === "待复核" && t.escalated ? "待复审" : t.status;
@@ -68,7 +73,7 @@ function shell() {
   $("#root").innerHTML = `
     <aside>
       <a href="#/home" class="brand">${brand}</a>
-      <nav><small>工作空间</small>${["home", "tasks", "pending", "reports"].map(nav).join("")}
+      <nav><small>工作空间</small>${["home", "tasks", "pending", "reports", "stats"].map(nav).join("")}
         <small>系统管理</small>${nav("rules")}${admin() ? nav("members") : ""}
       </nav>
       <div class="sidefoot">
@@ -80,6 +85,7 @@ function shell() {
     <div class="main">
       <header><div class="row">${ib("menu", "panel-left", "切换导航")}<span class="divider"></span><b>${pages[S.page][0]}</b></div>
       <div class="row tools">
+        <span id="live" class="live ${S.live ? "on" : ""}" title="${S.live ? "实时推送已连接" : "实时推送未连接，使用定时刷新"}"><i></i><small>实时</small></span>
         <button class="quick" data-act="search">${icon("search", 16)}<span>搜索审核任务</span><kbd>Ctrl K</kbd></button>
         <button data-act="alerts" class="btn round bell" title="任务通知" aria-label="任务通知">${icon("bell", 20)}${badge() ? "<i></i>" : ""}</button>
         <span class="divider"></span>
@@ -93,6 +99,7 @@ function home() {
     <div class="kicker">${icon("sparkles", 15)} AI 智能初筛</div>
     <h1>广电视频内容审核</h1>
     <p>智能分析画面、语音与字幕，定位风险片段，辅助人工复核。</p>
+    <div class="row hero-actions">${btn("demo", "载入演示样片", "play", "primary")}<small>无需素材和网络，现场合成一段含 9 类风险点的 24 秒样片</small></div>
   </section>
   <form id="new" class="create">
    <section class="panel upload">
@@ -110,19 +117,38 @@ function home() {
      <div class="section-title"><h2>${icon("sliders-horizontal", 19)}审核设置</h2><button type="button" class="link muted" data-act="reset">${icon("rotate-ccw", 14)}重置</button></div>
      <label>任务名称<input id="title" name="title" maxlength="100" placeholder="上传后自动填入文件名，可修改"></label>
      <label>节目类型<select name="kind" id="kind">${opts(S.session.kinds)}</select></label>
-     <div class="dimension">分析维度<span title="默认开启全部维度">${icon("circle-help", 14)}</span></div>
-     <div class="dims">${[
-       ["image", "画面"],
-       ["audio-lines", "语音"],
-       ["captions", "字幕"],
-       ["brain-circuit", "语义"],
+     <div class="dimension">初筛模式</div>
+     <div class="modes" role="radiogroup" aria-label="初筛模式">${[
+       ["cloud", "cloud", "云端智能初筛", "DeepSeek 研判画面、语音与语义"],
+       ["local", "hard-drive", "本地快速初筛", "离线运行：字幕规则、技术质检、标识核验"],
      ]
-       .map(([i, t]) => `<span>${icon(i, 16)}${t}</span>`)
+       .map(
+         ([v, i, t, d]) =>
+           `<label class="mode"><input type="radio" name="mode" value="${v}" ${v === (S.session.configured ? "cloud" : "local") ? "checked" : ""}><span>${icon(i, 18)}<b>${t}</b><small>${d}</small></span></label>`,
+       )
        .join("")}</div>
+     <div class="dimension">分析维度<span title="随初筛模式变化">${icon("circle-help", 14)}</span></div>
+     <div class="dims" id="dims"></div>
      <button class="btn primary start" id="begin">${icon("scan-line", 20)}开始智能审核</button>
    </section>
   </form>
   <section class="panel recent"><div class="section-title"><h2>${icon("history", 19)}最近任务</h2><a class="link" href="#/tasks">查看全部 ${icon("chevron-right", 15)}</a></div><div id="recent"></div></section>`;
+}
+const DIMS = [
+  ["image", "画面", "cloud"],
+  ["audio-lines", "语音", "cloud"],
+  ["captions", "字幕", "all"],
+  ["brain-circuit", "语义", "cloud"],
+  ["gauge", "质检", "all"],
+  ["tag", "标识", "all"],
+];
+const chosenMode = () => $("input[name=mode]:checked")?.value || "local";
+function renderDims() {
+  const mode = chosenMode();
+  $("#dims").innerHTML = DIMS.map(
+    ([i, t, scope]) =>
+      `<span class="${scope === "all" || scope === mode ? "" : "off"}" title="${scope === "all" || scope === mode ? "本模式启用" : "仅云端模式"}">${icon(i, 16)}${t}</span>`,
+  ).join("");
 }
 function selectFile(file) {
   if (!file) return;
@@ -163,6 +189,8 @@ function bindUpload() {
     selectFile(e.dataTransfer.files[0]);
   };
   $("#file").onchange = (e) => selectFile(e.target.files[0]);
+  $$("input[name=mode]").forEach((r) => (r.onchange = renderDims));
+  renderDims();
   $("#sub").onchange = async (e) => {
     const f = e.target.files[0];
     if (!f) return;
@@ -180,15 +208,18 @@ function bindUpload() {
   };
   $("#new").onsubmit = (e) => {
     e.preventDefault();
-    if (!S.session.configured) return model();
+    const cloud = chosenMode() === "cloud";
+    if (cloud && !S.session.configured) return model();
     if (!upload) return toast("请先选择待审核的视频素材");
     if (!$("#title").value.trim()) return $("#title").focus();
     const form = new FormData(e.target);
     form.append("file", upload);
     form.append("subtitles", sub);
     confirmBox(
-      "提交云端初筛",
-      `<b>${esc(form.get("title"))}</b><p>视频会传至审核后端。系统将抽取的画面、音频分段和字幕发送至 DeepSeek，按接口用量计费。请确认素材已获授权，可交由云端处理。</p><p class="muted">初筛结果需要人工核验，抽帧可能遗漏短暂内容。</p>`,
+      cloud ? "提交云端初筛" : "提交本地初筛",
+      cloud
+        ? `<b>${esc(form.get("title"))}</b><p>视频会传至审核后端。系统将抽取的画面、音频分段和字幕发送至 DeepSeek，按接口用量计费。请确认素材已获授权，可交由云端处理。</p><p class="muted">初筛结果需要人工核验，抽帧可能遗漏短暂内容。</p>`
+        : `<b>${esc(form.get("title"))}</b><p>视频只在审核后端本机处理，不发送到任何云服务。本地模式检查外挂字幕、规则库、响度与画面技术指标及 AIGC 标识，不做语音转写和画面语义分析。</p><p class="muted">请在复核时完整审看原片。</p>`,
       "确认并开始",
       () => sendFile(form),
     );
@@ -278,6 +309,136 @@ function renderRows() {
 async function refresh() {
   S.tasks = await api("/tasks");
   renderRows();
+  const em = $('a[href="#/pending"] em');
+  const n = badge();
+  if (em && n) em.textContent = n;
+  else if (em) em.remove();
+  else if (n) $('a[href="#/pending"]')?.insertAdjacentHTML("beforeend", "<em>" + n + "</em>");
+}
+// Server-Sent Events：任务进度和他人的复核操作实时推送到页面，断线时回退为定时刷新。
+function setLive(on) {
+  S.live = on;
+  const el = $("#live");
+  if (!el) return;
+  el.classList.toggle("on", on);
+  el.title = on ? "实时推送已连接" : "实时推送未连接，使用定时刷新";
+}
+function connect() {
+  if (events || !window.EventSource) return;
+  events = new EventSource(API + "/events", { withCredentials: true });
+  events.onopen = () => setLive(true);
+  events.onerror = () => {
+    setLive(false);
+    if (events?.readyState === EventSource.CLOSED) events = null;
+    if (tick && !polling) polling = setTimeout(() => tick().catch(() => {}), 2600);
+  };
+  events.addEventListener("task", (e) => {
+    onTask(JSON.parse(e.data)).catch((err) => toast(err.message));
+  });
+}
+async function sync() {
+  stale = false;
+  S.task = await api("/tasks/" + S.id);
+  review($("#view"), S.task, true);
+}
+async function onTask(d) {
+  if (S.page === "detail" && d.id === S.id) {
+    if (d.deleted) {
+      toast("该任务已被删除");
+      return go("tasks");
+    }
+    if (!S.task || d.version <= S.task.version) return;
+    if (running(d) || running(S.task)) return tick?.();
+    if (d.actor && d.actor !== S.session.user?.name) {
+      if ($("#modal").open) {
+        stale = true;
+        return toast(d.actor + " 刚刚更新了此任务，关闭窗口后自动同步");
+      }
+      await sync();
+      return toast(d.actor + "：" + d.action);
+    }
+    return;
+  }
+  clearTimeout(later);
+  later = setTimeout(async () => {
+    if (["home", "tasks", "pending", "reports"].includes(S.page)) await refresh();
+    else if (S.page === "stats" && !running(d) && !$("#modal").open)
+      $("#view").innerHTML = statsPage(await api("/stats"));
+  }, 400);
+}
+$("#modal").addEventListener("close", () => {
+  if (stale && S.page === "detail") sync().catch((err) => toast(err.message));
+});
+const percent = (x) => (x == null ? "—" : Math.round(x * 100) + "%");
+function bar(parts, label) {
+  // 原生 SVG 堆叠条：viewBox 0–100，preserveAspectRatio=none 让条形随容器伸缩。
+  const total = parts.reduce((n, p) => n + p.value, 0) || 1;
+  let x = 0;
+  return `<svg class="bar" viewBox="0 0 100 10" preserveAspectRatio="none" role="img" aria-label="${esc(label)}"><rect width="100" height="10" rx="2" class="track"/>${parts
+    .map((p) => {
+      const w = (p.value / total) * 100;
+      const r = `<rect x="${x}" width="${w}" height="10" class="${p.cls}"><title>${esc(p.name)} ${p.value}</title></rect>`;
+      x += w;
+      return r;
+    })
+    .join("")}</svg>`;
+}
+function scale(rows, cls) {
+  const max = Math.max(1, ...rows.map(([, n]) => n));
+  return rows
+    .map(
+      ([k, n, own]) =>
+        `<div class="metric-row"><span title="${esc(k)}">${esc(k)}</span>${bar([{ name: k, value: n, cls: own || cls }, { name: "", value: max - n, cls: "none" }], k + " " + n)}<b>${n}</b></div>`,
+    )
+    .join("");
+}
+function statsPage(s) {
+  const risks = Object.values(s.levels).reduce((a, b) => a + b, 0);
+  const tiles = [
+    ["审核任务", s.tasks, "个"],
+    ["风险项", risks, "项"],
+    ["平均初筛耗时", s.analysisSeconds ?? "—", "秒"],
+    ["初筛耗时 / 片长", s.realtimeFactor ?? "—", "倍"],
+    ["平均复核耗时", s.reviewSeconds == null ? "—" : (s.reviewSeconds / 60).toFixed(1), "分钟"],
+  ];
+  const engines = Object.entries(s.engines).sort((a, b) => b[1].total - a[1].total);
+  const counts = (obj) =>
+    Object.entries(obj).length
+      ? Object.entries(obj)
+          .map(([k, n]) => `<span>${pill(k)}<b>${n}</b></span>`)
+          .join("")
+      : '<span class="muted">暂无</span>';
+  return `<div class="heading"><div><h1>数据看板</h1><p>汇总全部任务的初筛与复核结果，用于评估 AI 提示的可靠性和审核效率。</p></div>${ib("refresh-stats", "refresh-cw", "刷新")}</div>
+  <div class="kpis">${tiles.map(([k, v, u]) => `<div class="panel kpi"><small>${k}</small><b>${v}<small>${v === "—" ? "" : u}</small></b></div>`).join("")}</div>
+  <div class="statgrid">
+   <section class="panel"><div class="section-title"><h2>${icon("check")}各来源提示被人工确认的比例</h2></div>
+    <div class="legend"><span><i class="confirmed"></i>确认风险</span><span><i class="excluded"></i>排除风险</span><span><i class="pending"></i>待复核</span></div>
+    ${
+      engines.length
+        ? engines
+            .map(
+              ([name, e]) =>
+                `<div class="metric-row wide"><span><b>${esc(name)}</b><small>${e.total} 项 · 已处置 ${e.decided}</small></span>${bar(
+                  [
+                    { name: "确认", value: e.confirmed, cls: "confirmed" },
+                    { name: "排除", value: e.excluded, cls: "excluded" },
+                    { name: "待复核", value: e.total - e.decided, cls: "pending" },
+                  ],
+                  name,
+                )}<b title="确认 ÷（确认 + 排除）">${percent(e.precision)}</b></div>`,
+            )
+            .join("")
+        : empty("完成复核后显示", "chart-column")
+    }
+    <p class="hint">确认率 = 人工确认 ÷（确认 + 排除），衡量提示的精确程度。漏检无法从这里看出，需要另行抽查全片。</p></section>
+   <section class="panel"><div class="section-title"><h2>${icon("triangle-alert")}风险等级分布</h2></div>${scale(
+     ["高", "中", "低"].map((k, i) => [k + "风险", s.levels[k] || 0, ["high", "mid", "low"][i]]),
+     "level",
+   )}
+    <div class="section-title sub"><h2>${icon("list-video")}高频风险类型</h2></div>${s.titles.length ? scale(s.titles, "type") : empty("暂无风险项")}</section>
+   <section class="panel"><div class="section-title"><h2>${icon("gauge")}质检与标识</h2></div>
+    <dl class="counts"><dt>任务状态</dt><dd>${counts(s.status)}</dd><dt>初筛模式</dt><dd>${counts(Object.fromEntries(Object.entries(s.modes).map(([k, n]) => [k === "local" ? "本地初筛" : "云端初筛", n])))}</dd><dt>响度（GY/T 282-2014）</dt><dd>${counts(s.loudness)}</dd><dt>AIGC 标识</dt><dd>${counts(s.aigc)}</dd></dl></section>
+  </div>`;
 }
 function rules(data) {
   return `<div class="heading"><div><h1>审核规则</h1><p>按任务创建时的版本匹配语音和字幕。规则独立于 DeepSeek 的语境分析。</p></div>${admin() ? btn("add-rule", "新建规则", "plus", "primary") : ""}</div>
@@ -286,14 +447,63 @@ function rules(data) {
 }
 function members(data) {
   return `<div class="heading"><div><h1>成员管理</h1><p>${S.session.team ? "成员共享本工作空间的任务和报告。" : "当前为本机单人模式。设置管理员密码后可开启成员登录。"}</p></div>${btn("add-member", S.session.team ? "添加成员" : "启用团队登录", "user-plus", "primary")}</div>
-  <section class="panel">${data.map((m) => `<div class="rule"><div class="row"><div class="avatar">${esc(m.name[0])}</div><div><b>${esc(m.name)}</b> ${pill(m.role)}<p>${m.role === "管理员" ? "任务、复核、规则与成员管理" : m.role === "编辑" ? "提交素材、查看报告" : "提交素材、复核风险、出具报告"}</p></div></div>${m.role !== "管理员" ? btn("rm-member", "移除", "", "", 'data-id="' + esc(m.name) + '"') : ""}</div>`).join("")}</section>`;
+  <section class="panel">${data.map((m) => `<div class="rule"><div class="row"><div class="avatar">${esc(m.name[0])}</div><div><b>${esc(m.name)}</b> ${pill(m.role)}<p>${m.role === "管理员" ? "任务、复核、规则与成员管理" : m.role === "编辑" ? "提交素材、查看报告" : "提交素材、复核风险、出具报告"}</p></div></div><div class="row">${S.session.team && m.role !== "管理员" ? btn("reset-password", "重置密码", "", "", 'data-id="' + esc(m.name) + '"') : ""}${m.role !== "管理员" ? btn("rm-member", "移除", "", "", 'data-id="' + esc(m.name) + '"') : ""}</div></div>`).join("")}</section>`;
 }
 function model() {
-  modal(
-    "AI 服务",
-    `<div class="copy"><h3>DeepSeek · ${esc(S.session.model)}</h3><p>${S.session.configured ? "已配置后端密钥。实际调用状态以任务记录为准。" : "请在服务端设置 DEEPSEEK_API_KEY，或使用项目中的「配置密钥」工具后重启。"}</p><p>画面抽样后与语音转写、字幕一起分析。原文件由审核后端保管，调用云服务会产生费用。</p></div>`,
-  );
+  const { configured } = S.session;
+  if (!admin())
+    return modal(
+      "AI 服务",
+      `<div class="copy"><h3>DeepSeek · ${esc(S.session.model)}</h3><p>${configured ? "管理员已配置云端密钥。" : "尚未配置云端密钥，请联系审核管理员；也可以先使用本地快速初筛。"}</p></div>`,
+    );
+  return keyBox();
 }
+async function keyBox() {
+  const k = await api("/settings/key");
+  const remember = k.canSave
+    ? `<label class="check"><input type="checkbox" name="remember" value="1" ${k.saved ? "checked" : ""}>在本机加密保存（Windows DPAPI，仅当前系统用户可解密），重启后仍有效</label>`
+    : '<p class="hint">密钥只保存在运行中的后端进程里，重启后需重新输入。需要长期配置时，请改用 DEEPSEEK_API_KEY 环境变量。</p>';
+  modal(
+    "配置 DeepSeek 密钥",
+    `<form id="keyform" class="stack" autocomplete="off">
+      <div class="keystate">${pill(k.configured ? "已配置" : "未配置")}<span>${k.configured ? "当前密钥末 4 位 " + esc(k.tail || "****") + " · 模型 " + esc(k.model) : "模型 " + esc(k.model)}</span></div>
+      <label>API Key<input name="key" type="password" required minlength="8" maxlength="200" autocomplete="off" spellcheck="false" placeholder="sk-…" autofocus></label>
+      ${remember}
+      <p class="hint">保存前会用该密钥查询一次账户余额（不计费）以确认有效。密钥只发送到本机后端，页面不会再显示完整密钥。云端初筛按 DeepSeek 用量计费。</p>
+      <div id="keyresult"></div>
+    </form>`,
+    (k.configured ? btn("clear-key", "清除密钥", "trash-2", "danger") : "") +
+      button_close() +
+      `<button type="submit" class="btn primary" form="keyform">验证并保存</button>`,
+  );
+  $("#keyform").onsubmit = async (e) => {
+    e.preventDefault();
+    const b = e.submitter;
+    b.disabled = true;
+    b.textContent = "正在验证…";
+    const data = new FormData(e.target);
+    try {
+      const r = await api("/settings/key", "POST", {
+        key: data.get("key"),
+        remember: data.get("remember") === "1",
+      });
+      e.target.reset();
+      S.session.configured = true;
+      $("#keyresult").innerHTML = `<p class="ok">${icon("check", 16)}密钥有效${r.balance ? "，账户余额 " + esc(r.balance) : ""}${r.available ? "" : "（余额不足，云端调用可能失败）"}${r.savedNow ? "，已加密保存到本机" : r.savedNow === false ? "，但本机保存失败，本次运行内有效" : ""}。</p>`;
+      document.querySelectorAll(".engine small").forEach((el) => {
+        el.innerHTML = '<i class="dot"></i>服务已配置';
+      });
+      toast("DeepSeek 密钥已生效");
+      if (S.page === "home") renderDims();
+    } catch (err) {
+      $("#keyresult").innerHTML = `<p class="warn">${icon("triangle-alert", 15)}${esc(err.message)}</p>`;
+    } finally {
+      b.disabled = false;
+      b.textContent = "验证并保存";
+    }
+  };
+}
+const button_close = () => btn("close", "关闭");
 function search() {
   modal(
     "搜索审核任务",
@@ -326,6 +536,29 @@ async function handle(a, b) {
       );
     case "home":
       return go("home");
+    case "demo": {
+      const mode = $("input[name=mode]:checked") ? chosenMode() : "local";
+      const start = async () =>
+        go("detail/" + (await api("/demo", "POST", { mode })).id);
+      if (mode === "cloud") {
+        if (!S.session.configured) return model();
+        return confirmBox(
+          "载入演示样片",
+          "<p>后端将现场合成一段 24 秒的测试样片，并提交云端初筛。抽样画面、音频和字幕会发送至 DeepSeek，按用量计费。</p>",
+          "开始",
+          start,
+        );
+      }
+      b.disabled = true;
+      try {
+        return await start();
+      } finally {
+        b.disabled = false;
+      }
+    }
+    case "refresh-stats":
+      if (S.page === "stats") $("#view").innerHTML = statsPage(await api("/stats"));
+      return toast("数据已刷新");
     case "refresh":
       await refresh();
       return toast("任务列表已刷新");
@@ -341,6 +574,18 @@ async function handle(a, b) {
       return;
     case "model":
       return model();
+    case "clear-key":
+      return confirmBox(
+        "清除密钥",
+        "清除后云端初筛和 AI 助手不可用，本地快速初筛不受影响。Windows 下会同时删除本机加密保存的密钥。",
+        "清除",
+        async () => {
+          await api("/settings/key", "DELETE");
+          await route();
+          toast("已清除 DeepSeek 密钥");
+        },
+        true,
+      );
     case "search":
       return search();
     case "alerts":
@@ -361,13 +606,41 @@ async function handle(a, b) {
         "个人中心",
         `<div class="row"><span class="avatar">${esc(S.session.user.name[0])}</span><b>${esc(S.session.user.name)}</b>${pill(S.session.user.role)}</div><p>${S.session.team ? "团队登录已启用，登录有效期为 8 小时。" : "本机单人工作空间。可在成员管理中启用团队登录。"}</p>`,
         S.session.team
-          ? btn("logout", "退出登录", "log-out")
+          ? btn("password", "修改密码", "key-round") +
+              btn("logout", "退出登录", "log-out")
           : btn("manage", "成员管理", "users"),
+      );
+    case "password":
+      return formBox(
+        "修改密码",
+        `<label>当前密码<input name="current" type="password" autocomplete="current-password" required maxlength="128"></label><label>新密码<input name="password" type="password" autocomplete="new-password" required minlength="10" maxlength="128" placeholder="至少 10 位"></label><label>确认新密码<input name="confirm" type="password" autocomplete="new-password" required minlength="10" maxlength="128"></label><p class="muted">修改后，其他设备上的登录将失效。</p>`,
+        "保存",
+        async ({ current, password, confirm }) => {
+          if (password !== confirm) throw Error("两次输入的新密码不一致");
+          await api("/password", "POST", { current, password });
+          toast("密码已修改");
+        },
+      );
+    case "reset-password":
+      return formBox(
+        "重置「" + id + "」的密码",
+        `<label>新密码<input name="password" type="password" autocomplete="new-password" required minlength="10" maxlength="128" placeholder="至少 10 位"></label><p class="muted">重置后该成员需使用新密码重新登录。请通过安全渠道告知对方。</p>`,
+        "重置密码",
+        async (data) => {
+          await api(
+            "/members/" + encodeURIComponent(id) + "/password",
+            "POST",
+            data,
+          );
+          toast("已重置密码");
+        },
       );
     case "manage":
       close();
       return go("members");
     case "logout":
+      events?.close();
+      events = null;
       await api("/logout", "POST");
       close();
       return route();
@@ -461,6 +734,8 @@ async function route() {
     if (S.page === "members" && !admin()) return go("home");
     S.tasks = await api("/tasks");
     if (run !== generation) return;
+    connect();
+    stale = false;
     shell();
     const view = $("#view");
     document.title = pages[S.page][0] + " · 帧鉴 FrameGuard";
@@ -477,11 +752,15 @@ async function route() {
         await refresh();
         if (!S.tasks.some(running)) return;
       }
+      clearTimeout(polling);
+      polling = null;
+      if (S.live) return;
       polling = setTimeout(
         () => display().catch((err) => toast(err.message)),
         2600,
       );
     };
+    tick = display;
     if (S.page === "home") {
       view.innerHTML = home();
       bindUpload();
@@ -489,6 +768,7 @@ async function route() {
     } else if (S.page === "rules") view.innerHTML = rules(await api("/rules"));
     else if (S.page === "members")
       view.innerHTML = members(await api("/members"));
+    else if (S.page === "stats") view.innerHTML = statsPage(await api("/stats"));
     else if (S.page === "detail") return await display();
     else {
       view.innerHTML = listPage();
@@ -502,7 +782,7 @@ async function route() {
         renderRows();
       };
     }
-    if (S.tasks.some(running))
+    if (S.tasks.some(running) && !S.live)
       polling = setTimeout(
         () => display().catch((err) => toast(err.message)),
         2600,
@@ -523,6 +803,6 @@ document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key === "k" && S.session.user) {
     e.preventDefault();
     search();
-  }
+  } else if (S.page === "detail") shortcut(e);
 });
 route();
