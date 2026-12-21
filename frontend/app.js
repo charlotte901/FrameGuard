@@ -57,7 +57,7 @@ let polling = null,
 const mark =
   '<a class="mark" href="#/list" aria-label="帧鉴，回到片单"><img src="brand.svg" alt="" width="16" height="16"><span>帧鉴</span></a>';
 function shell() {
-  const { user, team, configured } = S.session;
+  const { user, configured, applicants } = S.session;
   const on = S.page === "field" ? "stats" : S.page;
   const nav = NAV.map(
     ([k, name]) =>
@@ -65,42 +65,73 @@ function shell() {
   ).join("");
   const menu = [
     admin()
-      ? `<button data-act="model">云端密钥<em>${configured ? "已配置" : "未配置"}</em></button><a href="#/members">成员</a>`
+      ? `<button data-act="model">云端密钥<em>${configured ? "已配置" : "未配置"}</em></button><a href="#/members">成员${applicants ? `<em>${applicants} 份申请</em>` : ""}</a>`
       : "",
     '<button data-act="keys">快捷键</button>',
-    team
-      ? '<button data-act="password">修改密码</button><button data-act="logout">退出</button>'
-      : "",
+    '<button data-act="password">修改密码</button><button data-act="logout">退出</button>',
   ].join("");
   $("#root").innerHTML = `<header class="bar">${mark}
       ${S.page === "detail" ? '<div id="ctx" class="ctx"></div>' : `<nav aria-label="主导航">${nav}</nav><span class="gap"></span>`}
       <span id="offline" class="offline" ${S.down ? "" : "hidden"}>连接中断，正在重试</span>
-      ${S.page === "detail" ? "" : `${S.page === "new" ? "" : '<a class="btn solid" href="#/new">送审</a>'}<details class="menu"><summary>${esc(user.name)}</summary><div>${menu}</div></details>`}
+      ${S.page === "detail" ? "" : `${S.page === "new" ? "" : '<a class="btn solid" href="#/new">送审</a>'}<details class="menu"><summary><span>${esc(user.name)}${applicants ? `<sup title="${applicants} 份注册申请">${applicants}</sup>` : ""}</span></summary><div>${menu}</div></details>`}
     </header><main id="view" class="${S.page}"></main>`;
 }
 
-// ---- 登录 ------------------------------------------------------------------
-function login() {
-  document.title = "登录 · 帧鉴";
-  $("#root").innerHTML =
-    `<main class="login"><div class="bars" aria-hidden="true"></div>
-    <form id="login" class="form"><h1>帧鉴</h1>
-      ${field("姓名", '<input name="name" required autocomplete="username">')}
-      ${field("密码", '<input name="password" type="password" required autocomplete="current-password">')}
-      <button class="btn solid">登录</button></form></main>`;
-  $("#login [name=name]").focus();
-  $("#login").onsubmit = async (e) => {
+// ---- 登录与注册 ------------------------------------------------------------
+/** 还没有人注册时直接是注册；之后在登录与注册之间切换，已填的姓名保留 */
+function gate(mode = "login", name = "") {
+  const { first } = S.session;
+  if (first) mode = "register";
+  const joining = mode === "register";
+  const title = joining ? "注册" : "登录";
+  document.title = title + " · 帧鉴";
+  const tab = (key, text) =>
+    `<button type="button" data-act="gate" data-key="${key}" aria-pressed="${key === mode}">${text}</button>`;
+  $("#root").innerHTML = `<main class="login"><div class="bars" aria-hidden="true"></div>
+    <form id="gate" class="form"><h1 class="mark"><img src="brand.svg" alt="" width="22" height="22"><span>帧鉴</span></h1>
+      <div class="heads"><div ${first ? "" : 'role="group" aria-label="登录或注册"'}>${first ? "<h2>注册</h2>" : tab("login", "登录") + tab("register", "注册")}</div></div>
+      ${field("姓名", `<input name="name" required maxlength="24" autocomplete="username" value="${esc(name)}">`)}
+      ${joining ? password("密码", "password", "new-password", fresh) + password("再输一次", "confirm", "new-password", 'minlength="10"') : password("密码", "password", "current-password")}
+      ${
+        joining && !first
+          ? `<fieldset class="row"><legend>角色</legend><div class="choice">${["编辑", "审核员"]
+              .map((v, i) => `<label><input type="radio" name="role" value="${v}" ${i ? "" : "checked"}><span>${v}</span></label>`)
+              .join("")}</div></fieldset>`
+          : ""
+      }
+      ${first ? '<p class="note">第一个注册的账号是管理员。</p>' : ""}
+      <p class="bad" id="wrong" role="alert"></p>
+      <button class="btn solid">${title}</button></form></main>`;
+  const form = $("#gate");
+  (name ? form.elements.password : form.elements.name).focus();
+  form.oninput = () => ($("#wrong").textContent = "");
+  form.onsubmit = async (e) => {
     e.preventDefault();
-    const b = e.submitter;
+    const b = e.submitter || $(".solid", form);
+    const { confirm, ...data } = Object.fromEntries(new FormData(form));
     b.disabled = true;
     try {
-      await api("/login", "POST", Object.fromEntries(new FormData(e.target)));
+      if (joining && confirm !== data.password) throw Error("两次输入的密码不一致");
+      // 后端可能在页面停留期间重启过，提交前换上新的令牌
+      S.session = await api("/status");
+      const { pending } = await api("/" + mode, "POST", data);
+      if (pending) return applied(data.name.trim());
       await route();
     } catch (err) {
-      toast(err.message);
+      $("#wrong").textContent =
+        err.message === "Failed to fetch" ? "连不上审核后端，请确认服务已启动。" : err.message;
       b.disabled = false;
     }
   };
+}
+/** 申请已提交：留在原地说明下一步，不用一闪而过的提示 */
+function applied(name) {
+  document.title = "申请已提交 · 帧鉴";
+  $("#gate").innerHTML = `<h1 class="mark"><img src="brand.svg" alt="" width="22" height="22"><span>帧鉴</span></h1>
+    <div class="heads"><div><h2 tabindex="-1">申请已提交</h2></div></div>
+    <p>管理员通过后，用“${esc(name)}”和刚才的密码登录。</p>
+    ${btn("gate", "返回登录", "solid", `type="button" data-key="login" data-id="${esc(name)}"`)}`;
+  $("#gate h2").focus();
 }
 
 // ---- 片单 ------------------------------------------------------------------
@@ -412,18 +443,13 @@ function rulesPage(data) {
     <p class="note">依据 <a href="https://www.nrta.gov.cn/art/2022/2/11/art_2060_59538.html" target="_blank" rel="noopener">广播电视管理条例</a>、GY/T 282-2014、GB 45438-2025。</p></div>`;
 }
 function membersPage(data) {
-  const { team, user } = S.session;
-  return `<div class="sheet narrow"><h1 class="sr">成员</h1><table><thead><tr><th>姓名</th><th>角色</th><th class="tools">${btn("add-member", team ? "添加成员" : "启用登录", "text")}</th></tr></thead><tbody>${data
-    .map(
-      (m) =>
-        `<tr><th scope="row">${esc(m.name)}</th><td>${esc(m.role)}</td><td class="tools">${
-          team && m.name !== user.name && m.role !== "管理员"
-            ? btn("reset-password", "重置密码", "text", `data-id="${esc(m.name)}"`) +
-              btn("rm-member", "移除", "text", `data-id="${esc(m.name)}"`)
-            : ""
-        }</td></tr>`,
-    )
-    .join("")}</tbody></table></div>`;
+  const row = ({ name, role, pending }) => {
+    const act = (a, label) => btn(a, label, "text", `data-id="${esc(name)}"`);
+    if (pending)
+      return `<tr><th scope="row">${esc(name)}<small>申请加入</small></th><td><select aria-label="${esc(name)}的角色">${opts(["编辑", "审核员"], role)}</select></td><td class="tools">${act("approve", "通过") + act("reject", "拒绝")}</td></tr>`;
+    return `<tr><th scope="row">${esc(name)}</th><td>${esc(role)}</td><td class="tools">${role === "管理员" ? "" : act("reset-password", "重置密码") + act("rm-member", "移除")}</td></tr>`;
+  };
+  return `<div class="sheet narrow"><h1 class="sr">成员</h1><table class="members"><thead><tr><th>姓名</th><th>角色</th><th class="tools">${btn("add-member", "添加成员", "text")}</th></tr></thead><tbody>${data.map(row).join("")}</tbody></table></div>`;
 }
 
 // ---- 云端密钥 --------------------------------------------------------------
@@ -600,7 +626,7 @@ async function handle(a, b) {
         "修改密码",
         password("当前密码", "current", "current-password") +
           password("新密码", "password", "new-password", fresh) +
-          password("再输一次", "confirm", "new-password", fresh),
+          password("再输一次", "confirm", "new-password", 'minlength="10"'),
         "保存",
         async ({ current, password, confirm }) => {
           if (password !== confirm) throw Error("两次输入的新密码不一致");
@@ -643,13 +669,19 @@ async function handle(a, b) {
           await route();
         },
       );
+    case "gate":
+      return gate(b.dataset.key, id || $("#gate").elements.name?.value);
+    case "approve": {
+      const role = $("select", b.closest("tr")).value;
+      await api(`/members/${encodeURIComponent(id)}/approve`, "POST", { role });
+      toast(`已通过，${id}现在可以登录`);
+      return route();
+    }
     case "add-member":
       return formBox(
-        S.session.team ? "添加成员" : "启用登录",
-        (S.session.team
-          ? field("姓名", '<input name="name" maxlength="24" required autofocus>') +
-            field("角色", "<select name=\"role\"><option>审核员</option><option>编辑</option></select>")
-          : '<input name="name" type="hidden" value="审核管理员"><p>管理员登录名为“审核管理员”，启用后打开帧鉴都需要登录。</p>') +
+        "添加成员",
+        field("姓名", '<input name="name" maxlength="24" required autofocus>') +
+          field("角色", `<select name="role">${opts(["编辑", "审核员"])}</select>`) +
           password("密码", "password", "new-password", fresh),
         "保存",
         async (data) => {
@@ -669,19 +701,17 @@ async function handle(a, b) {
         },
       );
     case "delete-rule":
+    case "reject":
     case "rm-member": {
-      const rule = a === "delete-rule";
-      return confirmBox(
-        rule ? "删除规则" : "移除" + id,
-        rule
-          ? "<p>之后送审的片子不再检查这条规则。</p>"
-          : "<p>将立即失去访问权限，已有的操作记录会保留。</p>",
-        rule ? "删除" : "移除",
-        async () => {
-          await api(`/${rule ? "rules" : "members"}/${encodeURIComponent(id)}`, "DELETE");
-          await route();
-        },
-      );
+      const [title, desc, ok] = {
+        "delete-rule": ["删除规则", "之后送审的片子不再检查这条规则。", "删除"],
+        reject: [`拒绝${id}的申请`, "对方仍可以重新注册。", "拒绝"],
+        "rm-member": ["移除" + id, "将立即失去访问权限，已有的操作记录会保留。", "移除"],
+      }[a];
+      return confirmBox(title, `<p>${desc}</p>`, ok, async () => {
+        await api(`/${a === "delete-rule" ? "rules" : "members"}/${encodeURIComponent(id)}`, "DELETE");
+        await route();
+      });
     }
     default:
       return reviewAction(a, b, route);
@@ -706,7 +736,7 @@ async function route() {
   S.id = id;
   try {
     S.session = await api("/status");
-    if (!S.session.user) return login();
+    if (!S.session.user) return gate();
     if (S.page === "members" && !admin()) return go("list");
     if (run !== generation) return;
     connect();
