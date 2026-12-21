@@ -1,4 +1,4 @@
-import { esc, short, media, state as S, LEVEL, levelMark } from "./core.js";
+import { esc, short, media, state as S, LEVEL, levelMark, origin } from "./core.js";
 
 const percent = (v) => (v == null ? "" : Math.round(v * 100) + "%");
 const tabs = (rows) =>
@@ -55,7 +55,7 @@ export function statsPage(s, rows) {
     <p class="lead">${lead}</p>
     ${
       total
-        ? `<div class="split">${["高", "中", "低"]
+        ? `<div class="levels">${["高", "中", "低"]
             .filter((k) => s.levels[k])
             .map((k) => `<span class="${LEVEL[k]}" style="flex:${s.levels[k]}">${k} <b>${s.levels[k]}</b></span>`)
             .join("")}</div>`
@@ -68,7 +68,7 @@ export function statsPage(s, rows) {
           ? `<section><h2>提示来源</h2><table class="nums"><thead><tr><th></th><th>提示</th><th>已处置</th><th>确认</th><th>确认率</th></tr></thead><tbody>${engines
               .map(
                 ([k, e]) =>
-                  `<tr><th scope="row">${esc(k)}</th><td>${e.total}</td><td>${e.decided}</td><td>${e.confirmed}</td><td>${percent(e.precision)}</td></tr>`,
+                  `<tr><th scope="row">${esc(origin(k))}</th><td>${e.total}</td><td>${e.decided}</td><td>${e.confirmed}</td><td>${percent(e.precision)}</td></tr>`,
               )
               .join("")}</tbody></table></section>`
           : ""
@@ -82,7 +82,7 @@ export function fieldPage(rows) {
   const run = (t, name) =>
     !t
       ? `<td data-name="${name}">记录已删除</td>`
-      : `<td data-name="${name}"><a href="#/detail/${t.id}/field">${t.ready ? `内容 <b>${t.count}</b>，质检 <b>${t.technical}</b>` : esc(t.status)}</a>${t.ready ? `<p>${esc(t.content.join("、") || "没有内容疑点")}</p>` : ""}<small>${[t.incomplete ? "分析不完整" : "", t.seconds != null ? t.seconds.toFixed(1) + " 秒" : "", t.extra ? "补帧 " + t.extra : "", esc(t.revision || "")].filter(Boolean).join("，")}</small></td>`;
+      : `<td data-name="${name}"><a href="#/detail/${t.id}/field">${t.ready ? `内容 <b>${t.count}</b>，质检 <b>${t.technical}</b>` : esc(t.status)}</a>${t.ready ? `<p>${esc(t.content.join("、") || "没有内容疑点")}</p>` : ""}<small>${[t.incomplete ? "分析不完整" : "", t.seconds != null ? t.seconds.toFixed(1) + " 秒" : "", t.extra ? "补帧 " + t.extra : ""].filter(Boolean).join("，")}</small></td>`;
   return `<div class="sheet"><h1 class="sr">原片对照</h1>${tabs(rows)}${
     rows.length
       ? `<table class="compare"><thead><tr><th>公开原片</th><th>初测</th><th>复测</th><th>人工回看</th></tr></thead><tbody>${rows
@@ -90,7 +90,7 @@ export function fieldPage(rows) {
             const t = b?.ready ? b : a?.ready ? a : null;
             return `<tr><th scope="row"><div class="origin">${t ? `<a href="#/detail/${t.id}/field" tabindex="-1" aria-hidden="true"><img loading="lazy" alt="" src="${media(t.id, t.preview)}"></a>` : ""}<div>${esc(name)}<small><a target="_blank" rel="noopener noreferrer" href="${esc(url)}">${esc(publisher)}</a>${t ? " " + short(t.duration) : ""}</small></div></div></th>
               ${run(a, "初测")}${run(b, "复测")}
-              <td data-name="人工回看">${seek != null && b ? `<a href="#/detail/${b.id}/field/${seek}">${seek.toFixed(2)} 秒</a>` : ""}<p>${esc(check)}</p>${mid ? `<small><a href="#/detail/${mid.id}/field">中间一轮 ${esc(mid.revision)}</a></small>` : ""}</td></tr>`;
+              <td data-name="人工回看">${seek != null && b ? `<a href="#/detail/${b.id}/field/${seek}">${seek.toFixed(2)} 秒</a>` : ""}<p>${esc(check)}</p>${mid ? `<small><a href="#/detail/${mid.id}/field">中间一轮</a></small>` : ""}</td></tr>`;
           })
           .join("")}</tbody></table><p class="note">提示多少不代表准确率。人工回看点没有提供给模型。</p>`
       : '<p class="none">还没有对照记录。</p>'

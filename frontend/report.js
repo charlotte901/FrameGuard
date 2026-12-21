@@ -5,6 +5,7 @@ import {
   button as btn,
   levelMark,
   modal,
+  origin,
 } from "./core.js";
 import {
   AIGC_NOTE,
@@ -41,7 +42,7 @@ export function report(t) {
         ${(r.segments || []).map((p) => `<small>${esc(p.title)} ${span(p)}</small>`).join("")}
         ${(r.related || []).map((p) => `<small>${esc(p.source)} ${span(p)}${p.source === "画面" ? "" : " " + esc(p.text)}</small>`).join("")}
         ${r.reason ? `<p>依据：${esc(r.reason)}</p>` : ""}${r.contextReason ? `<p>语境：${esc(contextText(r))}。${esc(r.contextReason)}</p>` : ""}
-        <p>建议：${esc(r.tip)}</p><small>${esc(r.by)}，${esc(dim(r))}</small></td>
+        ${r.tip ? `<p>建议：${esc(r.tip)}</p>` : ""}<small>${esc(origin(r.by))}，${esc(dim(r))}</small></td>
       <td><b>${r.decision === "待复核" ? "未处置" : r.decision}</b>${r.reviewer && r.decision !== "待复核" ? `<small>${esc(r.reviewer)}</small>` : ""}${r.note ? `<p>${esc(r.note)}</p>` : ""}</td></tr>`;
   const measured = (v, unit) => (v == null ? "未测出" : v.toFixed(1) + " " + unit);
   const judge = (ok) => (ok == null ? "" : ok ? "达标" : "超标");

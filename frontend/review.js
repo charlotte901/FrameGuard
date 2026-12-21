@@ -15,6 +15,7 @@ import {
   iconButton as ib,
   levelMark,
   LEVEL,
+  origin,
   opts,
   field,
   modal,
@@ -45,6 +46,9 @@ export const fpsOf = (t) => t.info?.fps || 25;
 export const local = (t) => (t.info?.mode || t.mode) === "local";
 const at = (x) => Math.floor(x * 100) / 100;
 const editable = () => canReview() && S.task.status === "待复核";
+/** 复审要换一个人来定，提请的人自己不能再给结论（管理员除外） */
+const waiting = (t) =>
+  t.escalated && t.escalator === S.session.user.name && !admin();
 const video = () => $("#video");
 const risk = (id) => S.task.risks.find((r) => r.id === id);
 
@@ -182,10 +186,10 @@ function pack(risks) {
 function riskLane(t) {
   const d = t.info.duration || 1;
   const { lane, count } = pack(t.risks);
-  return `<div class="track" id="risklane" data-seek style="height:${count * 12}px">${t.risks
+  return `<div class="track" id="risklane" data-seek style="--rows:${count}">${t.risks
     .map(
       (r) =>
-        `<button tabindex="-1" class="band ${LEVEL[r.level]}${r.decision === "排除风险" ? " out" : ""}${r.id === chosen ? " on" : ""}" data-act="locate" data-id="${r.id}" style="left:${(r.start / d) * 100}%;width:${(Math.max(r.end - r.start, 0) / d) * 100}%;top:${lane[r.id] * 12}px" title="${esc(r.title)} ${cue(r.start, fpsOf(t))}" aria-label="${r.level}风险，${esc(r.title)}，${clock(r.start)}"></button>`,
+        `<button tabindex="-1" class="band ${LEVEL[r.level]}${r.decision === "排除风险" ? " out" : ""}${r.id === chosen ? " on" : ""}" data-act="locate" data-id="${r.id}" style="left:${(r.start / d) * 100}%;width:${(Math.max(r.end - r.start, 0) / d) * 100}%;--row:${lane[r.id]}" title="${esc(r.title)} ${cue(r.start, fpsOf(t))}" aria-label="${r.level}风险，${esc(r.title)}，${clock(r.start)}"></button>`,
     )
     .join("")}</div>`;
 }
@@ -259,7 +263,7 @@ function bindBay(t, resume) {
   v.onseeked = paint;
   v.ontimeupdate = () => v.paused && paint();
   v.onclick = () => (v.paused ? v.play().catch(() => {}) : v.pause());
-  v.onerror = () => toast("视频无法播放，请检查后端服务或浏览器解码支持");
+  v.onerror = () => toast("视频无法播放，请刷新页面重试");
   v.onvolumechange = () => {
     const b = $("#mutebtn");
     if (!b) return;
@@ -426,7 +430,7 @@ function evidence(t, r) {
     ["依据", r.reason && esc(r.reason)],
     ["语境", r.contextReason && `${esc(contextText(r))}。${esc(r.contextReason)}`],
     ["建议", esc(r.tip)],
-    ["来源", `${esc(r.by)}，${esc(dim(r))}${spoken ? "。转写可能有误，以原声为准" : ""}`],
+    ["来源", `${esc(origin(r.by))}，${esc(dim(r))}${spoken ? "。转写可能有误，以原声为准" : ""}`],
     ["复核", r.reviewer && r.decision !== "待复核" ? `${esc(r.reviewer)}，${VERDICT[r.decision]}${r.note ? "：" + esc(r.note) : ""}` : ""],
   ]
     .filter(([, v]) => v)
@@ -643,8 +647,8 @@ function foot(t) {
     return `<p class="closed"><b class="${t.report.decision === "复核通过" ? "" : "bad"}">${esc(t.report.decision)}</b>${esc(t.report.note)}<small>${esc(t.report.actor)}，${stamp(t.report.time)}</small></p>`;
   const n = t.risks.length;
   const d = n - pending(t);
-  return `<i class="done" style="width:${n ? (d / n) * 100 : 0}%"></i><span class="tally" role="status">${t.escalated ? esc(t.escalator || "审核员") + "提请复审<br>" : ""}${n ? `已核 <b>${d}</b>/${n}` : ""}</span>${last && last !== chosen && editable() ? btn("undo-last", "撤销<kbd>U</kbd>", "text", `title="撤销对“${esc(risk(last)?.title)}”的处置"`) : ""}<span class="gap"></span>
-    ${editable() ? btn("mark", "标注<kbd>M</kbd>", "text") + btn("submit", "提交结论", "solid") : ""}`;
+  return `<i class="done" style="width:${n ? (d / n) * 100 : 0}%"></i><span class="tally" role="status">${t.escalated ? (waiting(t) ? "已提请复审，等其他审核员处理<br>" : esc(t.escalator || "审核员") + "提请复审<br>") : ""}${n ? `已核 <b>${d}</b>/${n}` : ""}</span>${last && last !== chosen && editable() ? btn("undo-last", "撤销<kbd>U</kbd>", "text", `title="撤销对“${esc(risk(last)?.title)}”的处置"`) : ""}<span class="gap"></span>
+    ${editable() ? btn("mark", "标注<kbd>M</kbd>", "text") + (waiting(t) ? "" : btn("submit", "提交结论", "solid")) : ""}`;
 }
 function locate(id, play = false) {
   const r = risk(id);

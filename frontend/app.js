@@ -51,11 +51,20 @@ let polling = null,
   events = null,
   tick = null,
   stale = false,
-  later;
+  later,
+  who = "", // 刚注册或登录过的姓名，回到登录页时填好
+  back = ""; // 登录前想打开的地址
+
+const password = (label, name, complete, extra = "") =>
+  field(
+    label,
+    `<input name="${name}" type="password" autocomplete="${complete}" required maxlength="128" ${extra}>`,
+  );
+const FRESH = 'minlength="10" placeholder="至少 10 位"';
 
 // ---- 外壳 ------------------------------------------------------------------
 const mark =
-  '<a class="mark" href="#/list" aria-label="帧鉴，回到片单"><img src="brand.svg" alt="" width="16" height="16"><span>帧鉴</span></a>';
+  '<a class="mark" href="#/list" aria-label="帧鉴，回到片单"><img src="brand.svg" alt=""><span>帧鉴</span></a>';
 function shell() {
   const { user, configured, applicants } = S.session;
   const on = S.page === "field" ? "stats" : S.page;
@@ -77,61 +86,69 @@ function shell() {
     </header><main id="view" class="${S.page}"></main>`;
 }
 
-// ---- 登录与注册 ------------------------------------------------------------
-/** 还没有人注册时直接是注册；之后在登录与注册之间切换，已填的姓名保留 */
-function gate(mode = "login", name = "") {
-  const { first } = S.session;
-  if (first) mode = "register";
-  const joining = mode === "register";
-  const title = joining ? "注册" : "登录";
+// ---- 登录、注册、首次设置 --------------------------------------------------
+const PASS = {
+  login: password("密码", "password", "current-password"),
+  fresh: password("密码", "password", "new-password", FRESH) + password("再输一次密码", "confirm", "new-password", 'minlength="10"'),
+};
+const GATES = {
+  login: {
+    title: "登录",
+    submit: "登录",
+    fields: PASS.login,
+    other: '还没有账号？<a href="#/register">注册</a>',
+  },
+  register: {
+    title: "注册",
+    submit: "提交申请",
+    fields: `${PASS.fresh}<fieldset class="row"><legend>角色</legend><div class="choice">${["编辑", "审核员"]
+      .map((v, i) => `<label><input type="radio" name="role" value="${v}" ${i ? "" : "checked"}><span>${v}</span></label>`)
+      .join("")}</div></fieldset>`,
+    other: '已有账号？<a href="#/login">登录</a>',
+  },
+  // 平台里还没有任何账号时，先建管理员
+  setup: { title: "创建管理员账号", submit: "创建", fields: PASS.fresh, other: "" },
+};
+const doorway = (content) => {
+  $("#root").innerHTML = `<main class="gate"><div class="bars" aria-hidden="true"></div>
+    <section><p class="mark"><img src="brand.svg" alt="">帧鉴</p>${content}</section></main>`;
+};
+function gate(kind) {
+  const { title, submit, fields, other } = GATES[kind];
   document.title = title + " · 帧鉴";
-  const tab = (key, text) =>
-    `<button type="button" data-act="gate" data-key="${key}" aria-pressed="${key === mode}">${text}</button>`;
-  $("#root").innerHTML = `<main class="login"><div class="bars" aria-hidden="true"></div>
-    <form id="gate" class="form"><h1 class="mark"><img src="brand.svg" alt="" width="22" height="22"><span>帧鉴</span></h1>
-      <div class="heads"><div ${first ? "" : 'role="group" aria-label="登录或注册"'}>${first ? "<h2>注册</h2>" : tab("login", "登录") + tab("register", "注册")}</div></div>
-      ${field("姓名", `<input name="name" required maxlength="24" autocomplete="username" value="${esc(name)}">`)}
-      ${joining ? password("密码", "password", "new-password", fresh) + password("再输一次", "confirm", "new-password", 'minlength="10"') : password("密码", "password", "current-password")}
-      ${
-        joining && !first
-          ? `<fieldset class="row"><legend>角色</legend><div class="choice">${["编辑", "审核员"]
-              .map((v, i) => `<label><input type="radio" name="role" value="${v}" ${i ? "" : "checked"}><span>${v}</span></label>`)
-              .join("")}</div></fieldset>`
-          : ""
-      }
-      ${first ? '<p class="note">第一个注册的账号是管理员。</p>' : ""}
-      <p class="bad" id="wrong" role="alert"></p>
-      <button class="btn solid">${title}</button></form></main>`;
+  doorway(`<form id="gate" class="form"><h1>${title}</h1>
+      ${field("姓名", `<input name="name" required maxlength="24" autocomplete="username" value="${esc(kind === "login" ? who : "")}">`)}
+      ${fields}<p class="bad" id="wrong" role="alert"></p>
+      <button class="btn solid">${submit}</button>
+      ${other ? `<p class="other">${other}</p>` : ""}</form>`);
   const form = $("#gate");
-  (name ? form.elements.password : form.elements.name).focus();
+  const { name, password } = form.elements;
+  (name.value ? password : name).focus();
   form.oninput = () => ($("#wrong").textContent = "");
   form.onsubmit = async (e) => {
     e.preventDefault();
-    const b = e.submitter || $(".solid", form);
+    const b = $(".solid", form);
     const { confirm, ...data } = Object.fromEntries(new FormData(form));
     b.disabled = true;
     try {
-      if (joining && confirm !== data.password) throw Error("两次输入的密码不一致");
-      // 后端可能在页面停留期间重启过，提交前换上新的令牌
-      S.session = await api("/status");
-      const { pending } = await api("/" + mode, "POST", data);
-      if (pending) return applied(data.name.trim());
+      if (confirm != null && confirm !== data.password) throw Error("两次输入的密码不一致");
+      const { pending } = await api(kind === "login" ? "/login" : "/register", "POST", data);
+      who = data.name.trim();
+      if (pending) return applied();
       await route();
     } catch (err) {
-      $("#wrong").textContent =
-        err.message === "Failed to fetch" ? "连不上审核后端，请确认服务已启动。" : err.message;
+      $("#wrong").textContent = err.message;
       b.disabled = false;
     }
   };
 }
 /** 申请已提交：留在原地说明下一步，不用一闪而过的提示 */
-function applied(name) {
+function applied() {
   document.title = "申请已提交 · 帧鉴";
-  $("#gate").innerHTML = `<h1 class="mark"><img src="brand.svg" alt="" width="22" height="22"><span>帧鉴</span></h1>
-    <div class="heads"><div><h2 tabindex="-1">申请已提交</h2></div></div>
-    <p>管理员通过后，用“${esc(name)}”和刚才的密码登录。</p>
-    ${btn("gate", "返回登录", "solid", `type="button" data-key="login" data-id="${esc(name)}"`)}`;
-  $("#gate h2").focus();
+  doorway(`<div class="sent"><h1 tabindex="-1">申请已提交</h1>
+    <p>管理员通过后，用“${esc(who)}”和刚才的密码登录。</p>
+    <a class="btn solid" href="#/login">返回登录</a></div>`);
+  $(".sent h1").focus();
 }
 
 // ---- 片单 ------------------------------------------------------------------
@@ -201,6 +218,12 @@ function listPage() {
 }
 function renderList() {
   if (!$("#reel")) return;
+  // 一部片子都没有时，首页就是一块可以拖入视频的监视器
+  $("#view .heads").hidden = !S.tasks.length;
+  if (!S.tasks.length) {
+    $("#reel").innerHTML = `<li class="blank"><a id="drop" class="monitor bars" href="#/new"><p class="slate"><b>拖入视频，或点此送审</b></p></a></li>`;
+    return;
+  }
   const shown = FILTERS.map(([k, name, fn]) => [
     k,
     name,
@@ -227,7 +250,7 @@ function renderList() {
         return head + film(t);
       })
       .join("") ||
-    `<li class="none">${term ? "没有这个片名" : filter === "pending" ? "全部复核完了" : "还没有片子。把视频拖进来，或点右上角送审。"}</li>`;
+    `<li class="none">${term ? "没有这个片名" : filter === "pending" ? "全部复核完了" : "没有片子"}</li>`;
 }
 /** 沿时间带移动：缩略图走到那一帧；点击则从那一刻开始看 */
 function bindReel() {
@@ -305,7 +328,9 @@ function renderScope() {
       ? "只查字幕、响度、黑场、静帧和 AI 标识。"
       : S.session.configured
         ? "画面、声音和字幕会发到 DeepSeek，按用量计费。"
-        : "需要先配置 DeepSeek 密钥。";
+        : admin()
+          ? "需要先配置 DeepSeek 密钥。"
+          : "管理员还没有配置 DeepSeek 密钥。";
 }
 function renderSubtitle(name = "") {
   $("#subtitle").innerHTML = name
@@ -374,7 +399,7 @@ function bindUpload() {
     if (!cloud) return sendFile(form, e.submitter).catch((err) => toast(err.message));
     confirmBox(
       "发送到 DeepSeek",
-      `<p>《${esc(form.get("title"))}》的抽帧、音频和字幕将发送到 DeepSeek，按用量计费。请确认素材已获授权，可以交给云端处理。</p>`,
+      `<p>《${esc(form.get("title"))}》的抽帧、音频和字幕将发送到 DeepSeek，按用量计费。请确认素材可以交给云端处理。</p>`,
       "确认发送",
       (b) => sendFile(form, b),
     );
@@ -447,7 +472,9 @@ function membersPage(data) {
     const act = (a, label) => btn(a, label, "text", `data-id="${esc(name)}"`);
     if (pending)
       return `<tr><th scope="row">${esc(name)}<small>申请加入</small></th><td><select aria-label="${esc(name)}的角色">${opts(["编辑", "审核员"], role)}</select></td><td class="tools">${act("approve", "通过") + act("reject", "拒绝")}</td></tr>`;
-    return `<tr><th scope="row">${esc(name)}</th><td>${esc(role)}</td><td class="tools">${role === "管理员" ? "" : act("reset-password", "重置密码") + act("rm-member", "移除")}</td></tr>`;
+    return role === "管理员"
+      ? `<tr><th scope="row">${esc(name)}</th><td>${esc(role)}</td><td class="tools"></td></tr>`
+      : `<tr><th scope="row">${esc(name)}</th><td><select data-member="${esc(name)}" aria-label="${esc(name)}的角色">${opts(["编辑", "审核员"], role)}</select></td><td class="tools">${act("reset-password", "重置密码") + act("rm-member", "移除")}</td></tr>`;
   };
   return `<div class="sheet narrow"><h1 class="sr">成员</h1><table class="members"><thead><tr><th>姓名</th><th>角色</th><th class="tools">${btn("add-member", "添加成员", "text")}</th></tr></thead><tbody>${data.map(row).join("")}</tbody></table></div>`;
 }
@@ -460,7 +487,7 @@ async function keyBox() {
     "DeepSeek 密钥",
     `<form id="keyform" class="form" autocomplete="off">
       ${field("密钥", `<input name="key" type="password" required minlength="8" maxlength="200" autocomplete="off" spellcheck="false" placeholder="${k.configured ? "当前末四位 " + esc(k.tail || "****") : "sk-"}" autofocus>`)}
-      ${k.canSave ? `<label class="tick"><input type="checkbox" name="remember" value="1" ${k.saved ? "checked" : ""}>在本机加密保存</label>` : '<p class="note">只保存在内存中，后端重启后需重新输入。</p>'}
+      ${k.canSave ? `<label class="tick"><input type="checkbox" name="remember" value="1" ${k.saved ? "checked" : ""}>在本机加密保存</label>` : '<p class="note">平台重启后需要重新输入。</p>'}
       <p id="keyresult" aria-live="polite"></p></form>`,
     (k.configured ? btn("clear-key", "清除", "text") : "") +
       '<button class="btn solid" form="keyform">验证并保存</button>',
@@ -481,10 +508,10 @@ async function keyBox() {
       S.session.configured = true;
       out.className = "";
       out.textContent =
-        "密钥有效" +
+        "密钥有效，已保存" +
         (r.balance ? "，余额 " + r.balance : "") +
         (r.available ? "" : "，余额不足，云端调用可能失败") +
-        (r.savedNow === false ? "，本机保存失败，重启后需重新输入" : "");
+        (r.savedNow === false ? "，但没能保存到本机，平台重启后需要重新输入" : "");
       const em = $(".menu [data-act=model] em");
       if (em) em.textContent = "已配置";
       renderScope();
@@ -567,12 +594,6 @@ $("#modal").addEventListener("close", () => {
 });
 
 // ---- 操作分发 --------------------------------------------------------------
-const password = (label, name, complete, extra = "") =>
-  field(
-    label,
-    `<input name="${name}" type="password" autocomplete="${complete}" required maxlength="128" ${extra}>`,
-  );
-const fresh = 'minlength="10" placeholder="至少 10 位"';
 async function handle(a, b) {
   const id = b.dataset.id;
   if (b.closest(".menu")) b.closest(".menu").open = false;
@@ -592,7 +613,7 @@ async function handle(a, b) {
       if (mode === "cloud")
         return confirmBox(
           "演示样片",
-          "<p>后端合成一段 24 秒测试片，抽帧、音频和字幕会发送到 DeepSeek，费用约 0.1 元以内。</p>",
+          "<p>会合成一段 24 秒的测试片，抽帧、音频和字幕发送到 DeepSeek，按用量计费。</p>",
           "开始",
           start,
         );
@@ -624,8 +645,8 @@ async function handle(a, b) {
     case "password":
       return formBox(
         "修改密码",
-        password("当前密码", "current", "current-password") +
-          password("新密码", "password", "new-password", fresh) +
+        password("当前密码", "current", "current-password", "autofocus") +
+          password("新密码", "password", "new-password", FRESH) +
           password("再输一次", "confirm", "new-password", 'minlength="10"'),
         "保存",
         async ({ current, password, confirm }) => {
@@ -637,7 +658,7 @@ async function handle(a, b) {
     case "reset-password":
       return formBox(
         "重置" + id + "的密码",
-        password("新密码", "password", "new-password", fresh + " autofocus"),
+        password("新密码", "password", "new-password", FRESH + " autofocus"),
         "重置",
         async (data) => {
           await api("/members/" + encodeURIComponent(id) + "/password", "POST", data);
@@ -648,7 +669,8 @@ async function handle(a, b) {
       events?.close();
       events = null;
       await api("/logout", "POST");
-      return route();
+      back = "";
+      return go("login");
     case "switch": {
       const on = b.getAttribute("aria-checked") !== "true";
       await api(`/rules/${id}?enabled=${on}`, "PATCH");
@@ -661,7 +683,7 @@ async function handle(a, b) {
         "新增规则",
         field("疑点", '<input name="name" maxlength="24" required autofocus>') +
           field("等级", `<select name="level">${opts(["高", "中", "低"], "中")}</select>`) +
-          field("关键词", '<input name="keywords" required maxlength="180" placeholder="用 | 分隔，如 特效|速效">') +
+          field("关键词", '<input name="keywords" required maxlength="180" placeholder="多个词用顿号分开，如 特效、速效">') +
           field("建议", '<textarea name="tip" required maxlength="180"></textarea>'),
         "保存",
         async (data) => {
@@ -669,8 +691,6 @@ async function handle(a, b) {
           await route();
         },
       );
-    case "gate":
-      return gate(b.dataset.key, id || $("#gate").elements.name?.value);
     case "approve": {
       const role = $("select", b.closest("tr")).value;
       await api(`/members/${encodeURIComponent(id)}/approve`, "POST", { role });
@@ -682,7 +702,7 @@ async function handle(a, b) {
         "添加成员",
         field("姓名", '<input name="name" maxlength="24" required autofocus>') +
           field("角色", `<select name="role">${opts(["编辑", "审核员"])}</select>`) +
-          password("密码", "password", "new-password", fresh),
+          password("密码", "password", "new-password", FRESH),
         "保存",
         async (data) => {
           await api("/members", "POST", data);
@@ -736,7 +756,12 @@ async function route() {
   S.id = id;
   try {
     S.session = await api("/status");
-    if (!S.session.user) return gate();
+    const outside = ["login", "register"].includes(page);
+    if (!S.session.user) {
+      if (!outside) back = location.hash;
+      return gate(S.session.first ? "setup" : page === "register" ? "register" : "login");
+    }
+    if (outside) return location.replace(back || "#/list");
     if (S.page === "members" && !admin()) return go("list");
     if (run !== generation) return;
     connect();
@@ -800,7 +825,7 @@ async function route() {
   } catch (err) {
     if (run !== generation) return;
     $("#root").innerHTML =
-      `<main class="lost"><div class="bars" aria-hidden="true"></div><p>${esc(err.message === "Failed to fetch" ? "连不上审核后端，请确认服务已启动。" : err.message)}</p>${btn("retry-route", "重试", "solid")}<a class="btn text" href="#/list">回到片单</a></main>`;
+      `<main class="lost"><div class="bars" aria-hidden="true"></div><p>${esc(err.message)}</p>${btn("retry-route", "重试", "solid")}<a class="btn text" href="#/list">回到片单</a></main>`;
   }
 }
 document.addEventListener("click", (e) => {
@@ -808,6 +833,17 @@ document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-act]");
   if (!b || b.disabled) return;
   handle(b.dataset.act, b).catch((err) => toast(err.message));
+});
+document.addEventListener("change", async (e) => {
+  const name = e.target.dataset.member;
+  if (!name) return;
+  try {
+    await api("/members/" + encodeURIComponent(name), "PATCH", { role: e.target.value });
+    toast(`${name}现在是${e.target.value}`);
+  } catch (err) {
+    toast(err.message);
+    route();
+  }
 });
 window.addEventListener("hashchange", route);
 document.addEventListener("keydown", (e) => {

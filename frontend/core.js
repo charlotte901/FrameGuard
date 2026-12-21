@@ -3,8 +3,9 @@ import { icons } from "./icons.js";
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) =>
   Array.from(root.querySelectorAll(sel));
+/** n 是 16px 字号下的大小，随全站字号一起放大 */
 export const icon = (name, n = 18) =>
-  `<svg width="${n}" height="${n}" viewBox="0 0 24 24" aria-hidden="true" class="ic">${icons[name]}</svg>`;
+  `<svg style="width:${n / 16}rem;height:${n / 16}rem" viewBox="0 0 24 24" aria-hidden="true" class="ic">${icons[name]}</svg>`;
 export const esc = (v) =>
   String(v ?? "").replace(
     /[&<>"']/g,
@@ -64,7 +65,7 @@ export const canReview = () => state.session.user?.role !== "编辑";
 export const admin = () => state.session.user?.role === "管理员";
 export const running = (t) => ["初筛中", "排队中"].includes(t.status);
 
-export async function api(path, method = "GET", data) {
+export async function api(path, method = "GET", data, again = false) {
   const headers = { "X-FG-Token": state.session.token || "" };
   let body;
   if (data instanceof FormData) body = data;
@@ -77,9 +78,16 @@ export async function api(path, method = "GET", data) {
     headers,
     body,
     credentials: "include",
+  }).catch(() => {
+    throw Error("连不上服务器，请确认平台已启动。");
   });
-  const obj = await res.json().catch(() => ({ detail: "服务响应异常" }));
+  const obj = await res.json().catch(() => ({ detail: "服务器没有正常响应，请稍后重试。" }));
   if (!res.ok) {
+    // 平台重启后令牌会换新：取来新令牌，把刚才的操作重发一次
+    if (obj.code === "stale" && !again) {
+      state.session = await api("/status");
+      return api(path, method, data, true);
+    }
     if (res.status === 401 && path !== "/login") location.reload();
     throw new Error(
       typeof obj.detail === "string"
@@ -105,6 +113,8 @@ export const button = (action, label, cls = "", attrs = "") =>
   `<button type="button" data-act="${action}" class="btn ${cls}" ${attrs}>${label}</button>`;
 export const iconButton = (action, name, label, attrs = "", n = 18) =>
   `<button type="button" data-act="${action}" class="ico" title="${label}" aria-label="${label}" ${attrs}>${icon(name, n)}</button>`;
+/** 早先的记录里写作“本地规则”，界面上统一叫本机 */
+export const origin = (by) => by.replace("本地规则", "本机规则");
 /** 等级只用一个字和一种颜色表示，不加底色 */
 export const LEVEL = { 高: "h", 中: "m", 低: "l" };
 export const levelMark = (v) =>
