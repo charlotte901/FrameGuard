@@ -23,11 +23,12 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import engine
+from . import engine, evaluation
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.getenv("FG_DATA", ROOT / "data")).resolve()
 SITE = os.getenv("FG_ORIGIN", "").rstrip("/")
+API_PORT = int(os.getenv("FG_API_PORT", "8877"))
 WEB_PORT = os.getenv("FG_WEB_PORT", "5173")
 ORIGINS = (
     [SITE]
@@ -142,9 +143,11 @@ def process(tid):
             save(con, t)
 
     try:
+        started = time.monotonic()
         with db() as con:
             t = read(con, tid)
         result = engine.analyze(DATA / tid, t, progress)
+        result["info"]["processingSeconds"] = round(time.monotonic()-started, 3)
         with db() as con:
             t = read(con, tid)
             t.update(**result, status="待复核", percent=100, stage="初筛完成")
@@ -229,7 +232,7 @@ async def local_only(request: Request, call_next):
     if (
         origin
         and origin not in ORIGINS
-        and origin not in ("http://127.0.0.1:8877", "http://localhost:8877")
+        and origin not in (f"http://127.0.0.1:{API_PORT}", f"http://localhost:{API_PORT}")
     ):
         return JSONResponse({"detail": "来源受限"}, 403)
     if request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -278,6 +281,8 @@ def status(request: Request):
         token=TOKEN,
         user=request.state.profile,
         kinds=list(engine.GUIDES),
+        guides=engine.GUIDES,
+        dimensions=engine.ed.DIMENSIONS,
         team=team(),
     )
 
@@ -501,11 +506,18 @@ def listing():
                 ]
             },
             duration=t["info"].get("duration", 0),
+            content=sum(r.get("dimension") != "技术质检" for r in t["risks"]),
+            advisory=sum(bool(r.get("advisory")) for r in t["risks"]),
             total=len(t["risks"]),
             report=t.get("report"),
             high=sum(r["level"] == "高" for r in t["risks"]),
+            mid=sum(r["level"] == "中" for r in t["risks"]),
+            low=sum(r["level"] == "低" for r in t["risks"]),
+            confirmed=sum(r["decision"] == "确认风险" for r in t["risks"]),
             escalated=t.get("escalated", False),
             done=sum(r["decision"] != "待复核" for r in t["risks"]),
+            aigc=(t["info"].get("aigc") or {}).get("status"),
+            loudnessOk=(t["info"].get("qc") or {}).get("loudnessOk"),
         )
         for t in sorted(tasks, key=lambda t: t["created"], reverse=True)
     ]
@@ -522,7 +534,7 @@ def media(tid: str, name: str):
     import re
 
     if not re.fullmatch("[0-9a-f]{32}", tid) or not re.fullmatch(
-        r"video\.mp4|f\d\d\.jpg", name
+        r"video\.mp4|[fm]\d\d\.jpg", name
     ):
         raise HTTPException(404, "媒体路径无效")
     path = DATA / tid / name
@@ -812,6 +824,13 @@ def seconds(a, b):
         return None
 
 
+@app.get("/api/field")
+def field_comparisons():
+    with db() as con:
+        tasks = [json.loads(x[0]) for x in con.execute("SELECT body FROM tasks")]
+    return engine.field.comparisons(DATA,tasks)
+
+
 @app.get("/api/stats")
 def stats():
     """工作台统计：AI 初筛被人工确认的比例、风险分布、处理耗时、质检与标识结果。"""
@@ -821,6 +840,7 @@ def stats():
         "待复审" if t["status"] == "待复核" and t.get("escalated") else t["status"]
         for t in tasks
     )
+    dimensions = collections.Counter()
     levels = collections.Counter()
     titles = collections.Counter()
     engines = {}
@@ -832,6 +852,7 @@ def stats():
         for r in t["risks"]:
             levels[r["level"]] += 1
             titles[r["title"]] += 1
+            dimensions[r.get("dimension","未分类")] += 1
             # 人工标注的 by 是标注人姓名，统一归为「人工标注」来源。
             names = ["人工标注"] if r["source"] == "人工" else r["by"].split(" + ")
             for name in names:
@@ -846,7 +867,7 @@ def stats():
             t["created"],
         )
         done = next((e["time"] for e in t["events"] if e["action"].startswith("完成初筛")), None)
-        cost = seconds(created, done) if done else None
+        cost = info.get("processingSeconds", seconds(created, done) if done else None)
         if cost is not None:
             analysis.append(cost)
             if info.get("duration"):
@@ -870,10 +891,12 @@ def stats():
 
     return dict(
         tasks=len(tasks),
+        evaluation=evaluation.snapshot(DATA, tasks),
         status=dict(status),
         modes=dict(collections.Counter(t.get("mode", "cloud") for t in tasks)),
         levels={k: levels.get(k, 0) for k in engine.LEVELS},
         titles=titles.most_common(8),
+        dimensions=dict(dimensions),
         engines=engines,
         analysisSeconds=mean(analysis),
         realtimeFactor=mean(ratio),

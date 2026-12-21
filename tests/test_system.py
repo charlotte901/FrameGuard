@@ -15,48 +15,23 @@ from backend import main as api
 
 
 class Rules(unittest.TestCase):
-    def setUp(self):
-        e.RELAX.update(level=0, detail="")
-        self.addCleanup(e.RELAX.update, level=0, detail="")
-
-    def test_unstable_text_output(self):
+    def test_safety_persists_on_bad_output(self):
         batch = [[0, 2, "字幕", "开场"]]
-        junk = {"choices": [{"message": {"content": "抱歉，我无法按格式回答"}}]}
-        ok = {"choices": [{"message": {"content": '{"risks":[]}'}}]}
-        with patch.object(e, "request", side_effect=[junk, junk, ok]) as req:
-            risks, _, complete = e.infer(batch, "新闻资讯")
-        self.assertEqual((risks, complete), ([], True))
-        third = req.call_args_list[2].kwargs["json"]
-        self.assertNotIn("safety_check", third)
-        self.assertIn("response_format", third)
-        self.assertEqual(e.RELAX["level"], 1)
+        junk = {"choices": [{"message": {"content": "格式错误"}}]}
+        with patch.object(e, "request", return_value=junk) as req:
+            with self.assertRaises(RuntimeError):
+                e.infer(batch, "新闻资讯")
+        self.assertEqual(req.call_count, 2)
+        for call in req.call_args_list:
+            self.assertIn("safety_check", call.kwargs["json"])
+        self.assertTrue(e.safety_on())
 
-    def test_relax_on_rejection(self):
-        frame = Path(tempfile.mkstemp(suffix=".jpg")[1])
-        self.addCleanup(frame.unlink)
-        frame.write_bytes(b"\xff\xd8\xff")
-        batch = [[0, 2, "画面", frame], [0, 2, "字幕", "开场"]]
-        fenced = '说明如下：```json\n{"risks":[{"ref":1,"title":"夸大宣传","level":"中","evidence":"x","tip":"改"}]}\n```'
-        ok = {"choices": [{"message": {"content": fenced}}]}
-        rejected = [e.Rejected("unknown field: safety_check"), e.Rejected("response_format not supported with images")]
-        with patch.object(e, "request", side_effect=rejected + [ok]) as req:
-            risks, _, complete = e.infer(batch, "广告宣传")
-        sent = [c.kwargs["json"] for c in req.call_args_list]
-        # 默认：内容安全 + 文本输出（DeepSeek 不允许 safety_check 与 JSON 模式同用）
-        self.assertIn("safety_check", sent[0])
-        self.assertNotIn("response_format", sent[0])
-        self.assertIn("类别名", sent[0]["messages"][0]["content"])
-        # 放宽一级：关闭内容安全、改用 JSON 模式；放宽两级：两者都不用
-        self.assertNotIn("safety_check", sent[1])
-        self.assertIn("response_format", sent[1])
-        self.assertNotIn("safety_check", sent[2])
-        self.assertNotIn("response_format", sent[2])
-        self.assertEqual((risks[0]["title"], complete), ("夸大宣传", True))
-        self.assertEqual(e.RELAX["level"], 2)
-        # 已放宽后，再次被拒说明是其他原因，直接报错并带上 DeepSeek 的说明
+    def test_rejected_request_does_not_change_policy(self):
+        batch = [[0, 2, "字幕", "开场"]]
         with patch.object(e, "request", side_effect=e.Rejected("image too large")):
             with self.assertRaisesRegex(RuntimeError, "image too large"):
                 e.infer(batch, "广告宣传")
+        self.assertTrue(e.safety_on())
 
     def test_cues(self):
         cues = e.subtitles("WEBVTT\n\n00:00.300 --> 00:04.000\n<b>全网最低</b>", 3)
@@ -187,7 +162,7 @@ class Rules(unittest.TestCase):
             batch = kw["json"]["messages"][1]["content"]
             self.assertEqual(kw["json"]["safety_check"], {"level": "high"})
             self.assertTrue(any(b["type"] == "image_url" for b in batch))
-            risk = {"ref": 0, "title": "夸大宣传", "level": "中", "evidence": "x", "tip": "改"}
+            risk = {"ref": 0, "reason":"示例依据", "title": "夸大宣传", "level": "中", "evidence": "x", "tip": "改"}
             return {"choices": [{"message": {"content": json.dumps({"risks": [risk], "aigc": []})}}]}
 
         with tempfile.TemporaryDirectory() as d:
@@ -237,7 +212,7 @@ class Rules(unittest.TestCase):
         ok = {"choices": [{"message": {"content": '{"risks":[],"aigc":[0]}'}}]}
         with patch.object(e, "request", side_effect=[refused, ok]) as req:
             risks, labels, complete = e.infer(batch, "广告宣传")
-        self.assertTrue(complete)
+        self.assertFalse(complete)  # 被拦截画面未经分析，必须标为不完整
         self.assertEqual([(r["title"], r["start"], r["by"]) for r in risks],
                          [("云端安全审核拦截", 0, "DeepSeek 安全审核")])
         retried = req.call_args_list[1].kwargs["json"]
@@ -468,6 +443,11 @@ class Review(unittest.TestCase):
         self.assertEqual(t["status"], "待复核", t["stage"])
         self.assertEqual(t["mode"], "local")
         self.assertGreaterEqual(len(t["risks"]), 9)
+        row = next(x for x in self.c.get("/api/tasks").json() if x["id"] == tid)
+        self.assertEqual(
+            (row["high"], row["mid"], row["low"], row["total"]), (3, 3, 3, 9)
+        )
+        self.assertEqual((row["aigc"], row["loudnessOk"]), ("缺少显式标识", False))
         self.assertEqual(self.c.get(f"/api/media/{tid}/video.mp4").status_code, 200)
         with patch.object(api, "STREAM_SECONDS", 1):
             with self.c.stream(
@@ -502,7 +482,7 @@ class Review(unittest.TestCase):
 
     def test_stats(self):
         mark = dict(start=1, end=2, title="疑点", note="画面")
-        first = self.act(1, "mark", **mark).json()
+        self.assertEqual(len(self.act(1, "mark", **mark).json()["risks"]), 1)
         second = self.act(2, "mark", **dict(mark, start=3, end=4)).json()
         a, b = [r["id"] for r in second["risks"]]
         self.act(3, "resolve", risk=a, decision="确认风险")

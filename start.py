@@ -1,5 +1,6 @@
 """Windows/macOS/Linux 本地双服务启动器。密钥由后端启动时自行读取。"""
 
+import io
 import os
 import subprocess
 import sys
@@ -10,8 +11,9 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-# 前端端口可用 FG_WEB_PORT 修改，避免与本机其他开发服务冲突；后端固定 8877。
+# 前端端口可用 FG_WEB_PORT 修改，避免与本机其他开发服务冲突；后端端口可由 FG_API_PORT 调整。
 WEB_PORT = int(os.getenv("FG_WEB_PORT", "5173"))
+API_PORT = int(os.getenv("FG_API_PORT", "8877"))
 URL = f"http://127.0.0.1:{WEB_PORT}"
 os.chdir(ROOT)
 
@@ -20,14 +22,27 @@ class Frontend(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kw):
         super().__init__(*args, directory=str(ROOT / "frontend"), **kw)
 
+    def send_head(self):
+        if self.path.split("?")[0] in ("/", "/index.html"):
+            body = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+            body = body.replace(
+                "<head>", f'<head><meta name="fg-api-port" content="{API_PORT}">'
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return io.BytesIO(body)
+        return super().send_head()
+
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: http://127.0.0.1:8877 http://localhost:8877; "
-            "media-src blob: http://127.0.0.1:8877 http://localhost:8877; connect-src http://127.0.0.1:8877 http://localhost:8877; "
+            f"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: http://127.0.0.1:{API_PORT} http://localhost:{API_PORT}; "
+            f"media-src blob: http://127.0.0.1:{API_PORT} http://localhost:{API_PORT}; connect-src http://127.0.0.1:{API_PORT} http://localhost:{API_PORT}; "
             "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         )
         super().end_headers()
@@ -42,7 +57,7 @@ class Frontend(SimpleHTTPRequestHandler):
 def available():
     try:
         with urllib.request.urlopen(
-            "http://127.0.0.1:8877/api/status", timeout=1
+            f"http://127.0.0.1:{API_PORT}/api/status", timeout=1
         ) as res:
             return b"configured" in res.read()
     except OSError:
@@ -65,7 +80,7 @@ def serve():
                 "--host",
                 "127.0.0.1",
                 "--port",
-                "8877",
+                str(API_PORT),
                 "--no-access-log",
                 # SSE 长连接不会自行结束，限定优雅退出等待时间，避免关闭时卡住。
                 "--timeout-graceful-shutdown",
