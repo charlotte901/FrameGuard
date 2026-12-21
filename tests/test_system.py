@@ -448,6 +448,8 @@ class Review(unittest.TestCase):
             (row["high"], row["mid"], row["low"], row["total"]), (3, 3, 3, 9)
         )
         self.assertEqual((row["aigc"], row["loudnessOk"]), ("缺少显式标识", False))
+        self.assertEqual((len(row["marks"]), row["frames"]), (9, 14))
+        self.assertIn([10.8, 13.0, "高", False, False], row["marks"])
         self.assertEqual(self.c.get(f"/api/media/{tid}/video.mp4").status_code, 200)
         with patch.object(api, "STREAM_SECONDS", 1):
             with self.c.stream(

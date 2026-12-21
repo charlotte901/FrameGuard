@@ -518,6 +518,18 @@ def listing():
             done=sum(r["decision"] != "待复核" for r in t["risks"]),
             aigc=(t["info"].get("aigc") or {}).get("status"),
             loudnessOk=(t["info"].get("qc") or {}).get("loudnessOk"),
+            frames=t["info"].get("frames", 0),
+            # 片单按真实位置画出每个疑点：[开始, 结束, 等级, 是否已处置, 是否技术项]
+            marks=[
+                [
+                    r["start"],
+                    r["end"],
+                    r["level"],
+                    r["decision"] != "待复核",
+                    r.get("dimension") == "技术质检",
+                ]
+                for r in t["risks"]
+            ],
         )
         for t in sorted(tasks, key=lambda t: t["created"], reverse=True)
     ]
