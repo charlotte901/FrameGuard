@@ -1,4 +1,4 @@
-"""Windows/macOS/Linux 本地双服务启动器。"""
+"""Windows/macOS/Linux 本地双服务启动器。密钥由后端启动时自行读取。"""
 
 import os
 import subprocess
@@ -10,28 +10,10 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-URL = "http://127.0.0.1:5173"
+# 前端端口可用 FG_WEB_PORT 修改，避免与本机其他开发服务冲突；后端固定 8877。
+WEB_PORT = int(os.getenv("FG_WEB_PORT", "5173"))
+URL = f"http://127.0.0.1:{WEB_PORT}"
 os.chdir(ROOT)
-
-
-def load_settings():
-    config = ROOT / "data" / "key.dpapi"
-    if not config.exists():
-        config = Path(os.getenv("FG_KEY_FILE", str(config)))
-    if (
-        config.exists()
-        and not os.environ.get("DEEPSEEK_API_KEY")
-        and sys.platform == "win32"
-    ):
-        try:
-            import win32crypt
-
-            token = win32crypt.CryptUnprotectData(
-                bytes.fromhex(config.read_text()), None, None, None, 0
-            )[1]
-            os.environ["DEEPSEEK_API_KEY"] = token.decode("utf-16le")
-        except Exception:
-            print("本机密钥不可用，请重新配置密钥后启动初筛。")
 
 
 class Frontend(SimpleHTTPRequestHandler):
@@ -68,13 +50,12 @@ def available():
 
 
 def serve():
-    load_settings()
     if available():
         if "--quiet" not in sys.argv:
             webbrowser.open(URL)
         print("服务已在运行", URL)
         return
-    with ThreadingHTTPServer(("127.0.0.1", 5173), Frontend) as web:
+    with ThreadingHTTPServer(("127.0.0.1", WEB_PORT), Frontend) as web:
         p = subprocess.Popen(
             [
                 sys.executable,
@@ -86,6 +67,9 @@ def serve():
                 "--port",
                 "8877",
                 "--no-access-log",
+                # SSE 长连接不会自行结束，限定优雅退出等待时间，避免关闭时卡住。
+                "--timeout-graceful-shutdown",
+                "2",
             ]
         )
         try:

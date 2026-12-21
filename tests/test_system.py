@@ -1,7 +1,9 @@
 """离线回归测试。始终使用临时数据库，不发送素材。"""
 
+import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -13,6 +15,49 @@ from backend import main as api
 
 
 class Rules(unittest.TestCase):
+    def setUp(self):
+        e.RELAX.update(level=0, detail="")
+        self.addCleanup(e.RELAX.update, level=0, detail="")
+
+    def test_unstable_text_output(self):
+        batch = [[0, 2, "字幕", "开场"]]
+        junk = {"choices": [{"message": {"content": "抱歉，我无法按格式回答"}}]}
+        ok = {"choices": [{"message": {"content": '{"risks":[]}'}}]}
+        with patch.object(e, "request", side_effect=[junk, junk, ok]) as req:
+            risks, _, complete = e.infer(batch, "新闻资讯")
+        self.assertEqual((risks, complete), ([], True))
+        third = req.call_args_list[2].kwargs["json"]
+        self.assertNotIn("safety_check", third)
+        self.assertIn("response_format", third)
+        self.assertEqual(e.RELAX["level"], 1)
+
+    def test_relax_on_rejection(self):
+        frame = Path(tempfile.mkstemp(suffix=".jpg")[1])
+        self.addCleanup(frame.unlink)
+        frame.write_bytes(b"\xff\xd8\xff")
+        batch = [[0, 2, "画面", frame], [0, 2, "字幕", "开场"]]
+        fenced = '说明如下：```json\n{"risks":[{"ref":1,"title":"夸大宣传","level":"中","evidence":"x","tip":"改"}]}\n```'
+        ok = {"choices": [{"message": {"content": fenced}}]}
+        rejected = [e.Rejected("unknown field: safety_check"), e.Rejected("response_format not supported with images")]
+        with patch.object(e, "request", side_effect=rejected + [ok]) as req:
+            risks, _, complete = e.infer(batch, "广告宣传")
+        sent = [c.kwargs["json"] for c in req.call_args_list]
+        # 默认：内容安全 + 文本输出（DeepSeek 不允许 safety_check 与 JSON 模式同用）
+        self.assertIn("safety_check", sent[0])
+        self.assertNotIn("response_format", sent[0])
+        self.assertIn("类别名", sent[0]["messages"][0]["content"])
+        # 放宽一级：关闭内容安全、改用 JSON 模式；放宽两级：两者都不用
+        self.assertNotIn("safety_check", sent[1])
+        self.assertIn("response_format", sent[1])
+        self.assertNotIn("safety_check", sent[2])
+        self.assertNotIn("response_format", sent[2])
+        self.assertEqual((risks[0]["title"], complete), ("夸大宣传", True))
+        self.assertEqual(e.RELAX["level"], 2)
+        # 已放宽后，再次被拒说明是其他原因，直接报错并带上 DeepSeek 的说明
+        with patch.object(e, "request", side_effect=e.Rejected("image too large")):
+            with self.assertRaisesRegex(RuntimeError, "image too large"):
+                e.infer(batch, "广告宣传")
+
     def test_cues(self):
         cues = e.subtitles("WEBVTT\n\n00:00.300 --> 00:04.000\n<b>全网最低</b>", 3)
         self.assertEqual(cues, [[0.3, 3, "字幕", "全网最低"]])
@@ -40,6 +85,178 @@ class Rules(unittest.TestCase):
             7,
         )
         self.assertEqual([r["end"] for r in result], [1.6, 7])
+
+    def test_rule_checks(self):
+        log = "black_start:0 black_end:1.6 silence_start: 2 silence_end: 7.5"
+        text = [[0, 4, "语音", "联系电话 138-0013-8000，全网最低"]]
+        expected = sorted(r["title"] for r in e.detect(text, log, e.rules(), 8))
+        # 内置规则顺序变化不影响检测方式
+        shuffled = list(reversed(e.rules()))
+        self.assertEqual(
+            sorted(r["title"] for r in e.detect(text, log, shuffled, 8)), expected
+        )
+        # 旧版本保存的规则快照没有 check 字段，按固定编号识别
+        legacy = [{k: v for k, v in r.items() if k != "check"} for r in e.rules()]
+        self.assertEqual(
+            sorted(r["title"] for r in e.detect(text, log, legacy, 8)), expected
+        )
+        self.assertIn("个人信息暴露", expected)
+        self.assertIn("疑似黑场", expected)
+        # 自定义规则即使编号与内置规则相同，也只做关键词匹配
+        custom = dict(
+            id="7", name="自定义", level="低", keywords="全网", tip="检查", builtin=False
+        )
+        hits = e.detect(text, log, [custom], 8)
+        self.assertEqual([h["source"] for h in hits], ["语音"])
+
+    def test_key_priority(self):
+        with tempfile.TemporaryDirectory() as d:
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "from-env"}):
+                self.assertEqual(e.load_key(Path(d) / "key.dpapi"), "env")
+            with patch.dict(
+                os.environ, {"DEEPSEEK_API_KEY": "", "FG_KEY_FILE": ""}
+            ):
+                self.assertIsNone(e.load_key(Path(d) / "missing.dpapi"))
+
+    def test_measure(self):
+        log = (
+            "black_start:4 black_end:6.5 lavfi.freezedetect.freeze_start: 4.1\n"
+            "lavfi.freezedetect.freeze_end: 6.4 lavfi.freezedetect.freeze_start: 9\n"
+            "silence_start: 12\n[Parsed_ebur128_1] Summary:\n  Integrated loudness:\n"
+            "    I:         -31.4 LUFS\n  Loudness range:\n    LRA:         5.2 LU\n"
+            "  True peak:\n    Peak:        -1.2 dBFS\n"
+        )
+        qc = e.measure(log, 15)
+        # 与黑场重合的静止画面不重复报冻结帧；片尾未结束的区间截到片尾
+        self.assertEqual(qc["freeze"], [[9.0, 15]])
+        self.assertEqual(qc["silence"], [[12.0, 15]])
+        self.assertEqual((qc["loudness"], qc["lra"], qc["truePeak"]), (-31.4, 5.2, -1.2))
+        self.assertFalse(qc["loudnessOk"])
+        self.assertFalse(qc["truePeakOk"])
+        titles = [h["title"] for h in e.detect([], qc, e.rules(), 15)]
+        for name in ["疑似黑场", "疑似冻结帧", "长时静音", "响度不符合标准", "真峰值超标"]:
+            self.assertIn(name, titles)
+        quiet = e.measure("Summary:\n I: -70.0 LUFS\n Peak: -inf dBFS", 5)
+        self.assertIsNone(quiet["loudnessOk"])
+
+    def test_aigc_label(self):
+        fields = {"Label": "1", "ContentProducer": "p", "ProduceID": "x"}
+        self.assertEqual(e.label_object(json.dumps(fields))["ContentProducer"], "p")
+        self.assertEqual(e.label_object(json.dumps({"AIGC": fields}))["ProduceID"], "x")
+        self.assertIsNone(e.label_object('{"Label": "1"}'))
+        self.assertIsNone(e.label_object("AIGC"))
+        texts = [
+            [0, 1, "字幕", "本片部分画面由 AI 生成"],
+            [1, 2, "语音", "以下内容使用人工智能技术合成"],
+            [2, 3, "字幕", "AI 行业发展综述"],
+        ]
+        self.assertEqual(len(e.explicit_labels(texts)), 2)
+        status = e.aigc_status(e.label_object(json.dumps(fields)), [], "local")
+        self.assertEqual(status["status"], "缺少显式标识")
+        hit = e.detect([], "", e.rules(), 30, status)
+        self.assertEqual([h["title"] for h in hit], ["AIGC 显式标识缺失"])
+        self.assertEqual(hit[0]["end"], 5)
+
+    def test_demo_local(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            subs = e.demo(folder)
+            self.assertEqual(e.read_label(folder / "source")["ProduceID"], "demo-0001")
+            task = dict(mode="local", kind=e.DEMO_KIND, subtitles=subs, rules=e.rules())
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+                result = e.analyze(folder, task, lambda *a: None)
+        info = result["info"]
+        self.assertEqual((info["mode"], info["aiBatches"]), ("local", 0))
+        self.assertFalse(info["qc"]["loudnessOk"])
+        self.assertEqual(info["aigc"]["status"], "缺少显式标识")
+        titles = {r["title"] for r in result["risks"]}
+        expected = {
+            "响度不符合标准", "AIGC 显式标识缺失", "绝对化表述", "疑似黑场",
+            "夸大功效承诺", "疑似冻结帧", "个人信息暴露", "长时静音", "信息来源存疑",
+        }
+        self.assertEqual(titles, expected)
+
+    def test_cloud_pipeline(self):
+        """云端模式全流程：语音转写、分组研判、显式标识识别，DeepSeek 接口用桩替代。"""
+        calls = []
+
+        def fake(path, **kw):
+            calls.append(path)
+            if path == "/v1/tools/asr":
+                return {"text": "本节目部分画面由人工智能生成"}
+            batch = kw["json"]["messages"][1]["content"]
+            self.assertEqual(kw["json"]["safety_check"], {"level": "high"})
+            self.assertTrue(any(b["type"] == "image_url" for b in batch))
+            risk = {"ref": 0, "title": "夸大宣传", "level": "中", "evidence": "x", "tip": "改"}
+            return {"choices": [{"message": {"content": json.dumps({"risks": [risk], "aigc": []})}}]}
+
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            subs = e.demo(folder)
+            task = dict(mode="cloud", kind=e.DEMO_KIND, subtitles=subs, rules=e.rules())
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-only"}), patch.object(
+                e, "request", side_effect=fake
+            ):
+                result = e.analyze(folder, task, lambda *a: None)
+        info = result["info"]
+        self.assertEqual(calls.count("/v1/tools/asr"), 2)  # 24 秒音轨按 15 秒分段
+        self.assertEqual(info["aiBatches"], info["batches"])
+        self.assertFalse(info["incomplete"])
+        self.assertEqual(info["aigc"]["status"], "标识齐全")
+        titles = {r["title"] for r in result["risks"]}
+        self.assertNotIn("AIGC 显式标识缺失", titles)
+        self.assertIn("夸大宣传", titles)
+
+    def test_cloud_requires_key(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(
+            os.environ, {"DEEPSEEK_API_KEY": ""}
+        ):
+            with self.assertRaises(ValueError):
+                e.analyze(Path(d), {"mode": "cloud"}, lambda *a: None)
+
+    def test_safety_refusal(self):
+        frame = Path(tempfile.mkstemp(suffix=".jpg")[1])
+        self.addCleanup(frame.unlink)
+        frame.write_bytes(b"\xff\xd8\xff")
+        batch = [
+            [0, 2, "字幕", "开场"],
+            [0, 3, "画面", frame],
+            [2, 4, "字幕", "结尾"],
+        ]
+        refused = {
+            "choices": [
+                {
+                    "finish_reason": "content_filter",
+                    "message": {
+                        "content": "",
+                        "refusal": "The following images were blocked by content moderation: messages.1.content.3",
+                    },
+                }
+            ]
+        }
+        ok = {"choices": [{"message": {"content": '{"risks":[],"aigc":[0]}'}}]}
+        with patch.object(e, "request", side_effect=[refused, ok]) as req:
+            risks, labels, complete = e.infer(batch, "广告宣传")
+        self.assertTrue(complete)
+        self.assertEqual([(r["title"], r["start"], r["by"]) for r in risks],
+                         [("云端安全审核拦截", 0, "DeepSeek 安全审核")])
+        retried = req.call_args_list[1].kwargs["json"]
+        self.assertEqual(len(retried["messages"][1]["content"]), 4)
+        self.assertEqual(retried["safety_check"], {"level": "high"})
+        self.assertEqual(labels, [])  # aigc 只接受画面证据
+        with patch.object(e, "request", side_effect=e.Blocked("x")):
+            risks, _, complete = e.infer(batch, "广告宣传")
+        self.assertFalse(complete)
+        self.assertEqual((risks[0]["start"], risks[0]["end"]), (0, 4))
+
+    def test_model_labels(self):
+        frame = Path("f.jpg")
+        risks, labels = e.parse(
+            '{"risks":[{"ref":1,"title":"夸大宣传","level":"中","evidence":"画面","tip":"改"}],"aigc":[1,0,9]}',
+            [[0, 1, "字幕", "文字"], [1, 2, "画面", frame]],
+        )
+        self.assertEqual(risks[0]["evidence"], "画面")
+        self.assertEqual(labels, [[1, 2, "画面", "抽样画面中可见生成合成内容提示"]])
 
     def test_bad_model_output(self):
         with patch.object(
@@ -157,6 +374,188 @@ class Review(unittest.TestCase):
             self.act(1, "submit", decision="复核通过", note="已看").status_code, 403
         )
         self.assertEqual(self.c.get(self.path).status_code, 200)
+
+    def team(self):
+        self.c.post(
+            "/api/members",
+            json={"name": "审核管理员", "password": "example-demo-password"},
+        )
+        user = dict(name="审核一", password="reviewer-password", role="审核员")
+        self.c.post("/api/members", json=user)
+        return user
+
+    def test_login_throttle(self):
+        self.addCleanup(api.ATTEMPTS.clear)
+        user = self.team()
+        self.c.post("/api/logout")
+        wrong = dict(name="审核一", password="not-the-password")
+        codes = [self.c.post("/api/login", json=wrong).status_code for _ in range(12)]
+        self.assertEqual(codes[-1], 429)
+        # 同一来源的其他成员不受影响
+        admin = dict(name="审核管理员", password="example-demo-password")
+        self.assertEqual(self.c.post("/api/login", json=admin).status_code, 200)
+        self.assertEqual(self.c.post("/api/login", json=user).status_code, 429)
+
+    def test_password_change(self):
+        self.addCleanup(api.ATTEMPTS.clear)
+        user = self.team()
+        self.c.post("/api/logout")
+        self.c.post("/api/login", json=user)
+        bad = self.c.post(
+            "/api/password", json=dict(current="wrong-password", password="x" * 12)
+        )
+        self.assertEqual(bad.status_code, 400)
+        short = self.c.post(
+            "/api/password", json=dict(current=user["password"], password="short")
+        )
+        self.assertEqual(short.json()["detail"], "密码至少需要 10 位")
+        ok = self.c.post(
+            "/api/password",
+            json=dict(current=user["password"], password="brand-new-password"),
+        )
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(self.c.get(self.path).status_code, 200)
+        self.c.post("/api/logout")
+        self.assertEqual(self.c.post("/api/login", json=user).status_code, 401)
+        user["password"] = "brand-new-password"
+        self.assertEqual(self.c.post("/api/login", json=user).status_code, 200)
+        # 非管理员不能重置他人密码
+        self.assertEqual(
+            self.c.post(
+                "/api/members/审核管理员/password", json={"password": "y" * 12}
+            ).status_code,
+            403,
+        )
+
+    def test_admin_reset(self):
+        self.addCleanup(api.ATTEMPTS.clear)
+        user = self.team()
+        self.c.post("/api/logout")
+        self.c.post("/api/login", json=user)
+        reviewer = self.c.cookies.get("fg_session")
+        self.c.post("/api/logout")
+        admin = dict(name="审核管理员", password="example-demo-password")
+        self.c.post("/api/login", json=admin)
+        self.assertEqual(
+            self.c.post("/api/members/无此人/password", json={"password": "z" * 12})
+            .status_code,
+            404,
+        )
+        r = self.c.post("/api/members/审核一/password", json={"password": "z" * 12})
+        self.assertEqual(r.status_code, 200)
+        # 被重置成员的旧会话失效
+        self.assertNotIn(reviewer, api.SESSIONS)
+        self.c.post("/api/logout")
+        user["password"] = "z" * 12
+        self.assertEqual(self.c.post("/api/login", json=user).status_code, 200)
+
+    def wait(self, tid, timeout=60):
+        end = time.time() + timeout
+        while time.time() < end:
+            t = self.c.get("/api/tasks/" + tid).json()
+            if t["status"] not in ("排队中", "初筛中"):
+                return t
+            time.sleep(0.3)
+        self.fail("初筛超时")
+
+    def test_demo_and_events(self):
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+            self.assertEqual(self.c.post("/api/demo", json={"mode": "cloud"}).status_code, 503)
+            r = self.c.post("/api/demo", json={"mode": "local"})
+            self.assertEqual(r.status_code, 202)
+            tid = r.json()["id"]
+            t = self.wait(tid)
+        self.assertEqual(t["status"], "待复核", t["stage"])
+        self.assertEqual(t["mode"], "local")
+        self.assertGreaterEqual(len(t["risks"]), 9)
+        self.assertEqual(self.c.get(f"/api/media/{tid}/video.mp4").status_code, 200)
+        with patch.object(api, "STREAM_SECONDS", 1):
+            with self.c.stream(
+                "GET", "/api/events", headers={"Last-Event-ID": "0"}
+            ) as res:
+                self.assertEqual(res.headers["content-type"].split(";")[0], "text/event-stream")
+                body = "".join(res.iter_text())
+        events = [json.loads(x[6:]) for x in body.splitlines() if x.startswith("data: ")]
+        mine = [x for x in events if x["id"] == tid]
+        self.assertEqual(mine[-1]["status"], "待复核")
+        self.assertEqual([x["percent"] for x in mine if x["status"] == "初筛中"][:1], [8])
+        self.assertTrue(body.startswith("retry: 3000"))
+        # 重新初筛沿用本地模式，无需密钥
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+            child = self.c.post(f"/api/tasks/{tid}/retry").json()
+            self.assertEqual((child["mode"], child["parent"]), ("local", tid))
+            self.wait(child["id"])
+
+    def test_local_upload(self):
+        with tempfile.TemporaryDirectory() as d:
+            e.run(["-f", "lavfi", "-i", "testsrc2=size=320x240:duration=2", "-f", "mp4", Path(d) / "a.mp4"])
+            data = (Path(d) / "a.mp4").read_bytes()
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+            form = {"title": "本地", "kind": "新闻资讯"}
+            r = self.c.post("/api/tasks", files={"file": ("a.mp4", data)}, data=form)
+            self.assertEqual(r.status_code, 503)
+            r = self.c.post("/api/tasks", files={"file": ("a.mp4", data)}, data=dict(form, mode="local"))
+            self.assertEqual(r.status_code, 202)
+            t = self.wait(r.json()["id"])
+        self.assertEqual(t["status"], "待复核", t["stage"])
+        self.assertEqual(t["info"]["aigc"]["status"], "未检测到标识")
+
+    def test_stats(self):
+        mark = dict(start=1, end=2, title="疑点", note="画面")
+        first = self.act(1, "mark", **mark).json()
+        second = self.act(2, "mark", **dict(mark, start=3, end=4)).json()
+        a, b = [r["id"] for r in second["risks"]]
+        self.act(3, "resolve", risk=a, decision="确认风险")
+        self.act(4, "resolve", risk=b, decision="排除风险")
+        s = self.c.get("/api/stats").json()
+        self.assertEqual(s["tasks"], 1)
+        self.assertEqual(s["engines"]["人工标注"], dict(total=2, confirmed=1, excluded=1, precision=0.5, decided=2))
+        self.assertEqual(s["levels"]["中"], 2)
+
+    def test_key_settings(self):
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+            self.assertFalse(self.c.get("/api/settings/key").json()["configured"])
+            with patch.object(e, "balance", side_effect=ValueError("密钥无效")):
+                r = self.c.post("/api/settings/key", json={"key": "sk-wrong-key-123"})
+                self.assertEqual(r.status_code, 400)
+                self.assertEqual(os.environ["DEEPSEEK_API_KEY"], "")
+            with patch.object(e, "balance", side_effect=RuntimeError("无法连接 DeepSeek")):
+                self.assertEqual(
+                    self.c.post("/api/settings/key", json={"key": "sk-offline-123"}).status_code, 502
+                )
+            self.assertEqual(
+                self.c.post("/api/settings/key", json={"key": "sk bad key"}).status_code, 400
+            )
+            with patch.object(e, "balance", return_value=(True, "12.50 CNY")) as bal:
+                r = self.c.post("/api/settings/key", json={"key": " sk-good-key-abcd "})
+            body = r.json()
+            self.assertEqual(r.status_code, 200)
+            bal.assert_called_once_with("sk-good-key-abcd")
+            self.assertEqual((body["configured"], body["tail"], body["balance"]), (True, "abcd", "12.50 CNY"))
+            self.assertNotIn("sk-good-key-abcd", r.text)
+            self.assertEqual(os.environ["DEEPSEEK_API_KEY"], "sk-good-key-abcd")
+            self.assertTrue(self.c.get("/api/status").json()["configured"])
+            # 非管理员不能读写密钥
+            self.c.post("/api/members", json={"name": "审核管理员", "password": "example-demo-password"})
+            user = dict(name="审核二", password="reviewer-password", role="审核员")
+            self.c.post("/api/members", json=user)
+            self.c.post("/api/logout")
+            self.c.post("/api/login", json=user)
+            self.assertEqual(self.c.get("/api/settings/key").status_code, 403)
+            self.assertEqual(self.c.post("/api/settings/key", json={"key": "sk-x-12345678"}).status_code, 403)
+            self.c.post("/api/logout")
+            self.c.post("/api/login", json=dict(name="审核管理员", password="example-demo-password"))
+            self.assertFalse(self.c.delete("/api/settings/key").json()["configured"])
+            self.assertNotIn("DEEPSEEK_API_KEY", os.environ)
+
+    def test_rule_migration(self):
+        old = [{k: v for k, v in r.items() if k != "check"} for r in e.rules()[:9]]
+        with api.db() as con:
+            api.store_rules(con, old)
+            api.migrate_rules(con)
+            rows = api.current_rules(con)
+        self.assertEqual(len(rows), len(e.rules()))
+        self.assertTrue(all(r["check"] for r in rows))
 
     def test_rules(self):
         r = self.c.post(

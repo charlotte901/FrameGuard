@@ -1,5 +1,7 @@
 """多用户审片 API。任务、规则快照和操作记录由 SQLite 持久化。"""
 
+import asyncio
+import collections
 import hashlib
 import json
 import os
@@ -17,7 +19,7 @@ from typing import Literal
 
 from fastapi import FastAPI, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -26,7 +28,12 @@ from . import engine
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.getenv("FG_DATA", ROOT / "data")).resolve()
 SITE = os.getenv("FG_ORIGIN", "").rstrip("/")
-ORIGINS = [SITE] if SITE else ["http://127.0.0.1:5173", "http://localhost:5173"]
+WEB_PORT = os.getenv("FG_WEB_PORT", "5173")
+ORIGINS = (
+    [SITE]
+    if SITE
+    else [f"http://127.0.0.1:{WEB_PORT}", f"http://localhost:{WEB_PORT}"]
+)
 SESSIONS = {}
 ATTEMPTS = {}
 ADMIN = "审核管理员"
@@ -35,6 +42,25 @@ lock = threading.RLock()
 workers = ThreadPoolExecutor(1)
 TOKEN = secrets.token_urlsafe(24)
 LIMIT = 500 * 1024**2
+MODE = Literal["cloud", "local"]
+
+# 任务变更事件流：保存任务时追加一条，/api/events 以 SSE 推送给所有在线页面。
+FEED = collections.deque(maxlen=500)
+feed_lock = threading.Lock()
+SEQ = 0
+STREAM_SECONDS = 300  # 单条连接最长保持时间，到期后浏览器按 retry 自动重连
+
+
+def publish(payload):
+    global SEQ
+    with feed_lock:
+        SEQ += 1
+        FEED.append((SEQ, payload))
+
+
+def since(seq):
+    with feed_lock:
+        return SEQ, [x for x in FEED if x[0] > seq]
 
 
 @contextmanager
@@ -68,6 +94,18 @@ def save(con, t, action="", actor="系统"):
         t["events"].append(dict(time=now(), actor=actor, action=action))
     t["version"] += 1
     con.execute("INSERT OR REPLACE INTO tasks VALUES(?,?)", (t["id"], dump(t)))
+    # 在数据库锁内发布：客户端收到事件后再读取，会等到本次写入提交。
+    publish(
+        dict(
+            id=t["id"],
+            version=t["version"],
+            status=t["status"],
+            percent=t["percent"],
+            stage=t["stage"],
+            actor=actor if action else "",
+            action=action,
+        )
+    )
 
 
 def current_rules(con):
@@ -124,8 +162,26 @@ def process(tid):
             save(con, t, msg)
 
 
+def migrate_rules(con):
+    """为旧数据库补上新增的内置规则，并补齐内置规则的检测方式字段。"""
+    rows = current_rules(con)
+    have = {r["id"] for r in rows if r.get("builtin")}
+    changed = False
+    for r in rows:
+        if r.get("builtin") and not r.get("check"):
+            r["check"] = engine.check_of(r)
+            changed = True
+    for r in engine.rules():
+        if r["id"] not in have:
+            rows.append(r)
+            changed = True
+    if changed:
+        store_rules(con, rows)
+
+
 def initialize():
     DATA.mkdir(parents=True, exist_ok=True)
+    engine.load_key(KEY_FILE)
     with db() as con:
         con.executescript(
             "CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,body TEXT);"
@@ -134,6 +190,7 @@ def initialize():
         con.execute(
             'INSERT OR IGNORE INTO settings VALUES("rules",?)', (dump(engine.rules()),)
         )
+        migrate_rules(con)
         con.execute(
             "CREATE TABLE IF NOT EXISTS members(name TEXT PRIMARY KEY,role TEXT, salt TEXT, password TEXT)"
         )
@@ -191,6 +248,7 @@ async def local_only(request: Request, call_next):
         admin = profile["role"] == "管理员"
         if not admin and (
             path.startswith("/api/members")
+            or path.startswith("/api/settings")
             or request.method == "DELETE"
             or (path.startswith("/api/rules") and request.method != "GET")
         ):
@@ -281,21 +339,87 @@ def session(response, name):
     )
 
 
-@app.post("/api/login")
-def login(c: Credentials, response: Response, request: Request):
-    host = request.client.host
-    recent = [t for t in ATTEMPTS.get(host, []) if t > time.time() - 60]
+def throttle(key):
+    # 按「来源地址 + 成员名」计数。反向代理未转发真实地址时，
+    # 一个人输错密码只会暂时锁住该账号，不会挡住其他成员。
+    cutoff = time.time() - 60
+    for k in [k for k, v in ATTEMPTS.items() if not v or v[-1] <= cutoff]:
+        ATTEMPTS.pop(k, None)
+    recent = [t for t in ATTEMPTS.get(key, []) if t > cutoff]
     if len(recent) > 10:
         raise HTTPException(429, "请一分钟后再试")
-    ATTEMPTS[host] = recent + [time.time()]
+    ATTEMPTS[key] = recent + [time.time()]
+
+
+def verify(con, name, password):
+    row = con.execute(
+        "SELECT salt,password FROM members WHERE name=?", (name,)
+    ).fetchone()
+    return bool(row) and secrets.compare_digest(row[1], secret(password, row[0]))
+
+
+def set_password(con, name, password):
+    if len(password) < 10:
+        raise HTTPException(400, "密码至少需要 10 位")
+    salt = secrets.token_hex(20)
+    cur = con.execute(
+        "UPDATE members SET salt=?, password=? WHERE name=?",
+        (salt, secret(password, salt), name),
+    )
+    if not cur.rowcount:
+        raise HTTPException(404, "未找到该成员")
+
+
+def drop_sessions(name, keep=None):
+    for k, v in list(SESSIONS.items()):
+        if v[0] == name and k != keep:
+            SESSIONS.pop(k, None)
+
+
+@app.post("/api/login")
+def login(c: Credentials, response: Response, request: Request):
+    key = (request.client.host if request.client else "", c.name)
+    throttle(key)
     with db() as con:
-        row = con.execute(
-            "SELECT salt,password FROM members WHERE name=?", (c.name,)
-        ).fetchone()
-    if not row or not secrets.compare_digest(row[1], secret(c.password, row[0])):
+        ok = verify(con, c.name, c.password)
+    if not ok:
         raise HTTPException(401, "用户名或密码有误")
     session(response, c.name)
-    ATTEMPTS.pop(host, None)
+    ATTEMPTS.pop(key, None)
+    return {"ok": True}
+
+
+# 新密码的长度由 set_password 校验，以便返回中文提示。
+class PasswordChange(BaseModel):
+    current: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=128)
+
+
+@app.post("/api/password")
+def change_password(p: PasswordChange, request: Request):
+    """成员修改自己的密码，并让其他设备上的登录失效。"""
+    if not team():
+        raise HTTPException(400, "单人模式未设置密码，请先在成员管理中启用团队登录。")
+    name = request.state.profile["name"]
+    throttle((request.client.host if request.client else "", name))
+    with db() as con:
+        if not verify(con, name, p.current):
+            raise HTTPException(400, "当前密码有误")
+        set_password(con, name, p.password)
+    drop_sessions(name, keep=request.cookies.get("fg_session"))
+    return {"ok": True}
+
+
+class PasswordReset(BaseModel):
+    password: str = Field(min_length=1, max_length=128)
+
+
+@app.post("/api/members/{name}/password")
+def reset_password(name: str, p: PasswordReset):
+    """管理员为成员重置密码。中间件已限定仅管理员可访问 /api/members。"""
+    with db() as con:
+        set_password(con, name, p.password)
+    drop_sessions(name)
     return {"ok": True}
 
 
@@ -332,9 +456,7 @@ def create_member(c: Credentials, response: Response):
 def remove_member(name: str):
     with db() as con:
         con.execute("DELETE FROM members WHERE name=? AND role!=?", (name, "管理员"))
-        for k, v in list(SESSIONS.items()):
-            if v[0] == name:
-                SESSIONS.pop(k, None)
+    drop_sessions(name)
     return members()
 
 
@@ -424,11 +546,11 @@ def create(
     file: UploadFile,
     title: str = Form(max_length=100),
     kind: str = Form(max_length=24),
-    mode: Literal["cloud"] = Form("cloud"),
+    mode: MODE = Form("cloud"),
     subtitles: str = Form("", max_length=120000),
 ):
-    if not engine.key():
-        raise HTTPException(503, "请在后端配置 DeepSeek 密钥并重新启动。")
+    if mode == "cloud" and not engine.key():
+        raise HTTPException(503, "未配置 DeepSeek 密钥。可改用本地快速初筛，或配置密钥后重启后端。")
     if kind not in engine.GUIDES:
         raise HTTPException(400, "未知节目类型")
     if not file.size or file.size > LIMIT:
@@ -451,12 +573,12 @@ def create(
 
 @app.post("/api/tasks/{tid}/retry")
 def retry(tid: str, request: Request):
-    mode = "cloud"
-    if not engine.key():
-        raise HTTPException(503, "请先配置 DeepSeek 密钥。")
     uid = uuid.uuid4().hex
     with db() as con:
         parent = read(con, tid)
+        mode = parent.get("mode", "cloud")
+        if mode == "cloud" and not engine.key():
+            raise HTTPException(503, "请先配置 DeepSeek 密钥。")
         source = DATA / tid / "source"
         (DATA / uid).mkdir()
         try:
@@ -564,7 +686,201 @@ def delete(tid: str):
         except OSError:
             raise HTTPException(409, "请关闭正在播放该素材的窗口后重试。") from None
         con.execute("DELETE FROM tasks WHERE id=?", (tid,))
+    publish(dict(id=tid, deleted=True))
     return {"ok": True}
+
+
+KEY_FILE = ROOT / "data" / "key.dpapi"
+
+
+class KeyInput(BaseModel):
+    key: str = Field(min_length=8, max_length=200)
+    remember: bool = False
+
+
+def key_state():
+    token = engine.key()
+    return dict(
+        configured=bool(token),
+        tail=token[-4:] if len(token) > 8 else "",
+        model=engine.MODEL,
+        canSave=os.name == "nt",
+        saved=os.name == "nt" and engine.key_file(KEY_FILE).is_file(),
+    )
+
+
+@app.get("/api/settings/key")
+def get_key():
+    """密钥状态，只返回末 4 位，不回传密钥本身。仅管理员可访问。"""
+    return key_state()
+
+
+@app.post("/api/settings/key")
+def set_key(k: KeyInput):
+    """在页面中配置 DeepSeek 密钥：先查询余额校验有效性，再写入运行中的后端。"""
+    token = k.key.strip()
+    if any(c.isspace() for c in token) or not token.isascii():
+        raise HTTPException(400, "密钥格式不正确，请完整粘贴 DeepSeek API Key。")
+    try:
+        available, text = engine.balance(token)
+    except ValueError:
+        raise HTTPException(400, "DeepSeek 拒绝了这个密钥，请检查后重试。") from None
+    except RuntimeError as e:
+        raise HTTPException(502, str(e)) from None
+    os.environ["DEEPSEEK_API_KEY"] = token
+    saved = None
+    if k.remember and os.name == "nt":
+        try:
+            engine.save_key(token, KEY_FILE)
+            saved = True
+        except Exception:
+            saved = False
+    return dict(key_state(), available=available, balance=text, savedNow=saved)
+
+
+@app.delete("/api/settings/key")
+def clear_key():
+    """清除运行中的密钥；Windows 下一并删除本机加密保存的密钥文件。"""
+    os.environ.pop("DEEPSEEK_API_KEY", None)
+    path = engine.key_file(KEY_FILE)
+    if os.name == "nt" and path.is_file():
+        path.unlink()
+    return key_state()
+
+
+class Demo(BaseModel):
+    mode: MODE = "local"
+
+
+@app.post("/api/demo", status_code=202)
+def load_demo(d: Demo, request: Request):
+    """现场合成演示样片并创建初筛任务，答辩或断网时也能完整演示流程。"""
+    if d.mode == "cloud" and not engine.key():
+        raise HTTPException(503, "未配置 DeepSeek 密钥，请选择本地快速初筛。")
+    tid = uuid.uuid4().hex
+    folder = DATA / tid
+    folder.mkdir()
+    try:
+        subs = engine.demo(folder)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise HTTPException(500, "演示样片生成失败，请检查 FFmpeg 是否可用。") from None
+    return queue(
+        tid,
+        engine.DEMO_TITLE,
+        engine.DEMO_KIND,
+        d.mode,
+        subs,
+        request.state.profile["name"],
+    )
+
+
+@app.get("/api/events")
+async def events(request: Request):
+    """Server-Sent Events：推送任务进度与复核变更，替代前端定时轮询。"""
+    last = request.headers.get("last-event-id", "")
+    current = since(0)[0]
+    seq = int(last) if last.isdigit() and int(last) <= current else current
+
+    async def stream():
+        nonlocal seq
+        yield "retry: 3000\n\n"
+        start = beat = time.monotonic()
+        while time.monotonic() - start < STREAM_SECONDS:
+            if await request.is_disconnected():
+                break
+            latest, items = since(seq)
+            for n, payload in items:
+                yield f"id: {n}\nevent: task\ndata: {dump(payload)}\n\n"
+            seq = latest
+            if time.monotonic() - beat >= 15:
+                yield ": ping\n\n"
+                beat = time.monotonic()
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"X-Accel-Buffering": "no"},
+    )
+
+
+def seconds(a, b):
+    try:
+        return (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds()
+    except (TypeError, ValueError):
+        return None
+
+
+@app.get("/api/stats")
+def stats():
+    """工作台统计：AI 初筛被人工确认的比例、风险分布、处理耗时、质检与标识结果。"""
+    with db() as con:
+        tasks = [json.loads(x[0]) for x in con.execute("SELECT body FROM tasks")]
+    status = collections.Counter(
+        "待复审" if t["status"] == "待复核" and t.get("escalated") else t["status"]
+        for t in tasks
+    )
+    levels = collections.Counter()
+    titles = collections.Counter()
+    engines = {}
+    analysis, review, ratio = [], [], []
+    loud = collections.Counter()
+    labels = collections.Counter()
+    for t in tasks:
+        info = t.get("info") or {}
+        for r in t["risks"]:
+            levels[r["level"]] += 1
+            titles[r["title"]] += 1
+            # 人工标注的 by 是标注人姓名，统一归为「人工标注」来源。
+            names = ["人工标注"] if r["source"] == "人工" else r["by"].split(" + ")
+            for name in names:
+                e = engines.setdefault(name, dict(total=0, confirmed=0, excluded=0))
+                e["total"] += 1
+                if r["decision"] == "确认风险":
+                    e["confirmed"] += 1
+                elif r["decision"] == "排除风险":
+                    e["excluded"] += 1
+        created = next(
+            (e["time"] for e in t["events"] if "创建初筛任务" in e["action"] or "重新初筛" in e["action"]),
+            t["created"],
+        )
+        done = next((e["time"] for e in t["events"] if e["action"].startswith("完成初筛")), None)
+        cost = seconds(created, done) if done else None
+        if cost is not None:
+            analysis.append(cost)
+            if info.get("duration"):
+                ratio.append(cost / info["duration"])
+        if done and t.get("report"):
+            spent = seconds(done, t["report"]["time"])
+            if spent is not None:
+                review.append(spent)
+        qc = info.get("qc") or {}
+        if qc.get("loudnessOk") is not None:
+            loud["达标" if qc["loudnessOk"] else "超标"] += 1
+        if info.get("aigc"):
+            labels[info["aigc"]["status"]] += 1
+    for e in engines.values():
+        decided = e["confirmed"] + e["excluded"]
+        e["precision"] = round(e["confirmed"] / decided, 3) if decided else None
+        e["decided"] = decided
+
+    def mean(xs):
+        return round(sum(xs) / len(xs), 1) if xs else None
+
+    return dict(
+        tasks=len(tasks),
+        status=dict(status),
+        modes=dict(collections.Counter(t.get("mode", "cloud") for t in tasks)),
+        levels={k: levels.get(k, 0) for k in engine.LEVELS},
+        titles=titles.most_common(8),
+        engines=engines,
+        analysisSeconds=mean(analysis),
+        realtimeFactor=mean(ratio),
+        reviewSeconds=mean(review),
+        loudness=dict(loud),
+        aigc=dict(labels),
+    )
 
 
 class Rule(BaseModel):
@@ -595,7 +911,11 @@ def add_rule(rule: Rule):
             raise HTTPException(400, "请输入有效关键词和未使用的名称。规则最多 60 条。")
         data = rule.model_dump()
         data.update(
-            id=uuid.uuid4().hex, enabled=True, builtin=False, keywords="|".join(keys)
+            id=uuid.uuid4().hex,
+            enabled=True,
+            builtin=False,
+            check="keyword",
+            keywords="|".join(keys),
         )
         return store_rules(con, rows + [data])
 
@@ -616,3 +936,34 @@ def remove_rule(rid: str):
         return store_rules(
             con, [r for r in current_rules(con) if r["builtin"] or r["id"] != rid]
         )
+
+
+def cli(argv=None):
+    """命令行工具：python -m backend.main reset-password <成员名>
+
+    用于管理员忘记密码等无法登录的情况。需在停止后端或确认无人使用时运行，
+    完成后重启后端，使该成员已登录的会话失效。
+    """
+    import argparse
+    import getpass
+
+    parser = argparse.ArgumentParser(prog="python -m backend.main")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    reset = sub.add_parser("reset-password", help="重置成员密码")
+    reset.add_argument("name", nargs="?", default=ADMIN, help="成员名，默认审核管理员")
+    args = parser.parse_args(argv)
+    if not (DATA / "reviews.sqlite").exists():
+        raise SystemExit(f"未找到数据库：{DATA / 'reviews.sqlite'}")
+    first = getpass.getpass("新密码（至少 10 位）：")
+    if first != getpass.getpass("再次输入新密码："):
+        raise SystemExit("两次输入不一致，未修改。")
+    try:
+        with db() as con:
+            set_password(con, args.name, first)
+    except HTTPException as e:
+        raise SystemExit(e.detail) from None
+    print(f"已重置「{args.name}」的密码。请重启后端使旧会话失效。")
+
+
+if __name__ == "__main__":
+    cli()
