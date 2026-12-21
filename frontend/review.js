@@ -1,0 +1,316 @@
+import {
+  $,
+  $$,
+  icon,
+  esc,
+  stamp,
+  clock,
+  state as S,
+  api,
+  button as btn,
+  action as ib,
+  pill,
+  opts,
+  empty,
+  modal,
+  formBox,
+  close,
+  toast,
+  confirmBox,
+  go,
+  canReview,
+  media,
+  download,
+} from "./core.js";
+let chosen, tab, level;
+const done = (t) => t.risks.filter((x) => x.decision !== "待复核").length;
+const final = (t) => t.risks.filter((x) => x.decision === "确认风险").length;
+const interval = (r) => clock(r.start) + " – " + clock(r.end);
+const at = (t) => Math.floor(t * 100) / 100;
+const editable = () => canReview() && !S.task.report;
+const jump = (sec) => {
+  const v = $("video");
+  if (v) {
+    v.pause();
+    v.currentTime = sec;
+  }
+};
+const logs = (t) =>
+  t.events
+    .slice()
+    .reverse()
+    .map(
+      (e) =>
+        `<div class="log"><small>${stamp(e.time)} · ${esc(e.actor)}</small><p>${esc(e.action)}</p></div>`,
+    )
+    .join("");
+function summary(t) {
+  const info = t.info;
+  return `<div class="facts">${[
+    ["画面采样", info.frames + " 帧"],
+    ["语音转写", info.audio ? info.asr + " 段" : "无音轨"],
+    ["云端分析", info.aiBatches + " / " + info.batches + " 组"],
+    ["疑点确认", final(t) + " 项"],
+  ]
+    .map(([k, v]) => `<div><small>${k}</small><b>${v}</b></div>`)
+    .join("")}</div>`;
+}
+function warnings(t) {
+  return t.warnings
+    .map((w) => `<p class="warn">${icon("triangle-alert", 15)}${esc(w)}</p>`)
+    .join("");
+}
+export function review(view, t) {
+  const info = t.info;
+  const active = t.status === "待复核" || !!t.report;
+  const heading = `<div class="heading reviewhead"><div><a class="link" href="#/tasks">${icon("arrow-left", 16)}返回任务</a><h1>${esc(t.title)} ${pill(t.report?.decision || (t.escalated ? "待复审" : t.status))}</h1><p>${esc(t.kind)}　·　${stamp(t.created)}${active ? "　·　" + info.width + " × " + info.height + "　·　" + clock(info.duration) : ""}</p></div>
+ <div class="row actions">${active ? btn("ask", "AI 助手", "sparkles") + btn("report", "审核报告", "file-text") : ""}${active || t.status === "失败" ? btn("retry", "重新初筛", "refresh-cw") : ""}</div></div>`;
+  if (!active) {
+    view.innerHTML =
+      heading +
+      `<section class="panel progress">${icon(t.status === "失败" ? "alert-circle" : "scan-line", 48)}<h2>${esc(t.stage)}</h2><progress max="100" value="${t.percent}"></progress><p>${t.percent}% · ${t.status === "失败" ? "任务未完成，未生成审核结论。" : "任务在后台处理，可离开此页。"}</p><a class="link" href="#/tasks">查看任务列表</a></section>`;
+    return;
+  }
+  tab = "风险清单";
+  level = "全部";
+  chosen = (t.risks.find((r) => r.decision === "待复核") || t.risks[0])?.id;
+  view.innerHTML =
+    heading +
+    `<div class="review">
+   <div class="stack">
+    <section class="panel player">
+      <video controls preload="metadata" playsinline crossorigin="use-credentials" poster="${media(t.id, "f01.jpg")}" src="${media(t.id)}"></video>
+      <div class="timebar"><div class="section-title"><h3>风险时间轴</h3>${editable() ? btn("mark", "人工标注", "map-pin-plus") : ""}</div><div id="track"></div><div class="row between"><small>00:00:00</small><small id="playtime"></small><small>${clock(info.duration)}</small></div></div>
+    </section>
+    <section class="panel scope"><div class="section-title"><h2>${icon("scan-search")}分析范围</h2><small>${esc(info.model)}</small></div>${summary(t)}${warnings(t)}<p class="hint">画面为抽样分析，语音按分段定位。时间轴展示证据所在区间，提交前请通看全片。</p></section>
+    ${t.report ? `<section class="panel scope"><h2>复核结论　${pill(t.report.decision)}</h2><p>${esc(t.report.note)}</p><small>${esc(t.report.actor)} · ${stamp(t.report.time)}</small></section>` : ""}
+   </div>
+   <section class="panel findings"><div id="tabs"></div><div id="feed"></div><div id="resolve"></div></section>
+  </div>`;
+  const v = $("video");
+  v.ontimeupdate = () => {
+    if ($("#playtime")) $("#playtime").textContent = clock(v.currentTime);
+    if ($("#marker"))
+      $("#marker").style.left = (v.currentTime / info.duration) * 100 + "%";
+  };
+  v.onerror = () => toast("视频暂时无法播放，检查服务或浏览器解码支持");
+  $("#track").onclick = (e) => {
+    if (e.target.closest("button")) return;
+    const rect = $("#track").getBoundingClientRect();
+    jump(((e.clientX - rect.left) / rect.width) * info.duration);
+  };
+  draw();
+}
+function draw() {
+  const t = S.task;
+  const { duration, wave } = t.info;
+  $("#track").innerHTML = `<div class="wave">${wave
+    .filter((_, i) => i % 3 === 0)
+    .map((x) => '<i style="height:' + Math.max(5, x) + '%"></i>')
+    .join(
+      "",
+    )}</div>${t.risks.map((r) => `<button data-act="locate" data-id="${r.id}" title="${esc(r.title)} · ${interval(r)}" class="band l${r.level}" style="left:${(r.start / duration) * 100}%;width:${((r.end - r.start) / duration) * 100}%"></button>`).join("")}<span id="marker" style="left:${($("video").currentTime / duration) * 100}%"></span>`;
+  $("#tabs").innerHTML =
+    `<div class="tabs">${["风险清单", "语音字幕", "操作记录"].map((x) => `<button data-act="tab" data-tab="${x}" class="${x === tab ? "active" : ""}">${x}${x === "风险清单" ? " " + t.risks.length : ""}</button>`).join("")}</div>`;
+  let list = t.risks.filter((r) => level === "全部" || r.level === level);
+  $("#feed").innerHTML =
+    tab === "操作记录"
+      ? logs(t)
+      : tab === "语音字幕"
+        ? t.texts
+            .map(
+              ([a, b, s, text]) =>
+                `<button class="line" data-act="jump" data-time="${a}"><small>${clock(a)} – ${clock(b)}　${esc(s)}</small><p>${esc(text)}</p></button>`,
+            )
+            .join("") || empty("暂无语音或外挂字幕", "captions")
+        : `<div class="levels">${["全部", "高", "中", "低"].map((v) => `<button data-act="level" data-level="${v}" class="${level === v ? "on" : ""}">${v === "全部" ? v : v + "风险"} ${t.risks.filter((r) => v === "全部" || r.level === v).length}</button>`).join("")}</div>` +
+          (list
+            .map(
+              (
+                r,
+              ) => `<article id="r${r.id}" class="risk ${r.id === chosen ? "chosen" : ""}">
+   <button class="riskbtn" data-act="locate" data-id="${r.id}"><div>${pill(r.level)}<b>${esc(r.title)}</b>${r.decision !== "待复核" ? pill(r.decision) : ""}</div>
+    <small>${icon("clock", 13)} ${interval(r)}　·　${esc(r.source)}　·　${esc(r.by)}</small></button>
+   ${
+     chosen === r.id
+       ? `<div class="evidence"><p>${esc(r.evidence)}</p><strong>${icon("lightbulb", 16)}修改建议</strong><p>${esc(r.tip)}</p>
+   ${r.reviewer ? '<p class="muted">' + esc(r.reviewer) + " · " + esc(r.note || r.decision) + "</p>" : ""}
+   ${editable() ? `<div class="row end">${r.decision !== "待复核" ? btn("resolve-risk", "撤销", "", "", 'data-v="待复核"') : ""}${btn("resolve-risk", "排除风险", "x", "", 'data-v="排除风险"')}${btn("resolve-risk", "确认风险", "check", "primary", 'data-v="确认风险"')}</div>` : ""}</div>`
+       : ""
+   }
+ </article>`,
+            )
+            .join("") ||
+            empty(
+              t.risks.length
+                ? "该等级暂无风险"
+                : "未发现疑点，仍需人工通看原片",
+              "shield-check",
+            ));
+  $("#resolve").innerHTML =
+    `<span>已复核 <b>${done(t)} / ${t.risks.length}</b></span>${editable() ? btn("submit", "提交复核", "clipboard-check", "primary") : btn("report", "查看报告", "file-text", "primary")}`;
+}
+function locate(id) {
+  tab = "风险清单";
+  chosen = id;
+  const r = S.task.risks.find((r) => r.id === id);
+  if (!r) return;
+  if (level !== r.level) level = "全部";
+  draw();
+  jump(r.start);
+  $("#r" + id)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+async function change(body) {
+  const t = S.task;
+  S.task = await api("/tasks/" + t.id, "PATCH", {
+    version: t.version,
+    ...body,
+  });
+}
+function report(t) {
+  modal(
+    "内容风险审核报告",
+    `<div id="paper">
+ <div class="row between"><small>帧鉴 FrameGuard · ${stamp(t.created)}</small>${pill(t.report?.decision || "待复核")}</div>
+ <h1>${esc(t.title)}</h1><p>${esc(t.kind)}　·　${clock(t.info.duration)}　·　${esc(t.info.model)}</p>
+ <small>任务编号　${t.id}</small>${summary(t)}${warnings(t)}
+ <h3>人工意见</h3>
+ ${t.report ? `<p>${esc(t.report.note)}</p><small>${esc(t.report.actor)}　${stamp(t.report.time)}</small>` : "<p>尚未归档，本报告为草稿。</p>"}
+ <h3>风险明细（${t.risks.length}）</h3>
+ ${t.risks.map((r) => `<div class="log"><b>${pill(r.level)}　${esc(r.title)}　${pill(r.decision)}</b><p>${interval(r)} · ${esc(r.source)} · ${esc(r.by)}</p><p>证据　${esc(r.evidence)}</p><p>建议　${esc(r.tip)}</p><small>${esc(r.reviewer)}　${esc(r.note)}</small></div>`).join("") || "<p>未检出疑点。</p>"}
+ <h3>操作记录</h3>${logs(t)}
+ <p>本次启用规则　${
+   t.rules
+     .filter((r) => r.enabled)
+     .map((r) => esc(r.name))
+     .join("、") || "无"
+ }</p>
+ <p>抽样画面和分段语音可能遗漏内容。本报告用于辅助审核，不能替代正式播出审查。</p>
+ </div>`,
+    btn("json", "导出 JSON", "download") +
+      btn("print", "打印 / 保存 PDF", "printer", "primary"),
+    "wide",
+  );
+}
+function ask() {
+  const t = S.task;
+  modal(
+    "DeepSeek 审核助手",
+    `<div class="copy"><p>依据本次风险证据、转写文本和复核记录回答。请避免在问题中输入其他敏感信息。</p><div class="row suggestions">${["按风险优先级列出修改清单", "哪些地方还需要人工核实？"].map((x) => btn("suggest", x)).join("")}</div><form id="ask"><textarea name="question" maxlength="400" required placeholder="向 AI 提问，例如这段解说词如何改写？"></textarea><button class="btn primary">发送问题</button></form><div id="answer"></div></div>`,
+  );
+  const out = $("#answer");
+  $("#ask").onsubmit = async (e) => {
+    e.preventDefault();
+    const b = e.submitter;
+    b.disabled = true;
+    out.textContent = "正在分析任务证据…";
+    try {
+      out.textContent = (
+        await api(
+          "/tasks/" + t.id + "/ask",
+          "POST",
+          Object.fromEntries(new FormData(e.target)),
+        )
+      ).answer;
+    } catch (err) {
+      out.textContent = err.message;
+    } finally {
+      b.disabled = false;
+    }
+  };
+}
+export async function reviewAction(a, b, route) {
+  const t = S.task;
+  if (!t) return;
+  switch (a) {
+    case "retry":
+      return confirmBox(
+        "重新初筛",
+        "将按最新规则建立独立任务，保留本次记录。画面、音频和字幕会再次发送至 DeepSeek 并按用量计费。",
+        "重新提交",
+        async () =>
+          go("detail/" + (await api("/tasks/" + t.id + "/retry", "POST")).id),
+      );
+    case "level":
+      level = b.dataset.level;
+      return draw();
+    case "tab":
+      tab = b.dataset.tab;
+      return draw();
+    case "jump":
+      return jump(+b.dataset.time);
+    case "locate":
+      return locate(b.dataset.id);
+    case "resolve-risk": {
+      const choice = b.dataset.v;
+      if (choice === "待复核") {
+        await change({ action: "resolve", risk: chosen, decision: choice });
+        draw();
+        return;
+      }
+      return formBox(
+        choice,
+        `<label>复核意见<textarea name="note" maxlength="600" placeholder="补充核查依据或修改建议（选填）"></textarea></label>`,
+        choice,
+        async (data) => {
+          await change({
+            action: "resolve",
+            risk: chosen,
+            decision: choice,
+            ...data,
+          });
+          const next = S.task.risks.find((r) => r.decision === "待复核");
+          if (next) locate(next.id);
+          else draw();
+          toast("已保存复核意见");
+        },
+      );
+    }
+    case "mark": {
+      const start = Math.min(at($("video").currentTime), t.info.duration - 0.1);
+      return formBox(
+        "人工标注风险",
+        `<label>风险名称<input required name="title" maxlength="32"></label><label>风险等级<select name="level">${opts(["高", "中", "低"], "中")}</select></label><div class="row"><label>开始（秒）<input name="start" type="number" required min="0" step=".01" value="${at(start)}"></label><label>结束（秒）<input name="end" type="number" required step=".01" value="${at(Math.min(start + 4, t.info.duration))}"></label></div><label>风险描述<textarea name="note" required maxlength="500"></textarea></label>`,
+        "添加标注",
+        async (data) => {
+          await change({ action: "mark", ...data });
+          locate(
+            S.task.risks.find((r) => !t.risks.some((o) => o.id === r.id)).id,
+          );
+        },
+      );
+    }
+    case "submit": {
+      const remaining = t.risks.length - done(t);
+      if (remaining) {
+        locate(t.risks.find((r) => r.decision === "待复核").id);
+        return toast("还有 " + remaining + " 项疑点需要复核");
+      }
+      const blocked = final(t) > 0 || t.info.incomplete;
+      return formBox(
+        "提交复核",
+        `<p>已确认 ${final(t)} 项风险。${blocked ? "存在确认风险或分析缺口，暂不能通过。" : "请确保已完整审看素材。"}提请复审会保留任务，其他结论提交后将归档。</p><label>审核结论<select name="decision">${opts([...(blocked ? [] : ["复核通过"]), "退回修改", "提请复审"])}</select></label><label>审核意见<textarea name="note" required maxlength="600" placeholder="填写最终意见或待复审事项"></textarea></label>`,
+        "确认提交",
+        async (data) => {
+          await change({ action: "submit", ...data });
+          await route();
+          toast("审核结论已保存");
+        },
+      );
+    }
+    case "ask":
+      return ask();
+    case "suggest":
+      $("#ask textarea").value = b.textContent;
+      return;
+    case "report":
+      return report(t);
+    case "json":
+      return download(
+        "FrameGuard-" + t.id + ".json",
+        new Blob([JSON.stringify(t, null, 2)], { type: "application/json" }),
+      );
+    case "print":
+      return window.print();
+  }
+}
