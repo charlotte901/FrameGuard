@@ -38,6 +38,9 @@ ORIGINS = (
 SESSIONS = {}
 ATTEMPTS = {}
 ADMIN = "审核管理员"
+# Cookie 不区分端口。名字带上端口，同一台电脑开多个实例时才不会互相挤掉登录。
+COOKIE = f"fg_session_{API_PORT}"
+WAITING = 50  # 待通过申请的上限，防止被人反复注册塞满
 
 lock = threading.RLock()
 workers = ThreadPoolExecutor(1)
@@ -194,9 +197,11 @@ def initialize():
             'INSERT OR IGNORE INTO settings VALUES("rules",?)', (dump(engine.rules()),)
         )
         migrate_rules(con)
-        con.execute(
-            "CREATE TABLE IF NOT EXISTS members(name TEXT PRIMARY KEY,role TEXT, salt TEXT, password TEXT)"
-        )
+        # 待通过的申请单独存放，登录和权限判断只看 members，不会误放行。
+        for table in ("members", "applicants"):
+            con.execute(
+                f"CREATE TABLE IF NOT EXISTS {table}(name TEXT PRIMARY KEY,role TEXT, salt TEXT, password TEXT)"
+            )
         if not con.execute("SELECT 1 FROM members").fetchone() and os.getenv(
             "FG_ADMIN_PASSWORD"
         ):
@@ -245,7 +250,8 @@ async def local_only(request: Request, call_next):
     profile = identity(request)
     path = request.url.path
     request.state.profile = profile
-    if path not in ("/api/status", "/api/login") and path.startswith("/api/"):
+    public = ("/api/status", "/api/login", "/api/register")
+    if path not in public and path.startswith("/api/"):
         if not profile:
             return JSONResponse({"detail": "登录已失效，请重新登录"}, 401)
         admin = profile["role"] == "管理员"
@@ -275,27 +281,25 @@ app.add_middleware(
 
 @app.get("/api/status")
 def status(request: Request):
+    profile = request.state.profile
+    with db() as con:
+        first = not con.execute("SELECT 1 FROM members").fetchone()
+        waiting = con.execute("SELECT count(*) FROM applicants").fetchone()[0]
     return dict(
         configured=bool(engine.key()),
         model=engine.MODEL,
         token=TOKEN,
-        user=request.state.profile,
+        user=profile,
         kinds=list(engine.GUIDES),
         guides=engine.GUIDES,
         dimensions=engine.ed.DIMENSIONS,
-        team=team(),
+        first=first,
+        applicants=waiting if profile and profile["role"] == "管理员" else 0,
     )
 
 
-def team():
-    with db() as con:
-        return bool(con.execute("SELECT 1 FROM members").fetchone())
-
-
 def identity(req):
-    if not team():
-        return {"name": ADMIN, "role": "管理员"}
-    value = SESSIONS.get(req.cookies.get("fg_session"))
+    value = SESSIONS.get(req.cookies.get(COOKIE))
     if value and value[1] > time.time():
         with db() as con:
             row = con.execute(
@@ -311,17 +315,24 @@ def secret(password, salt):
     ).hex()
 
 
-def register(con, name, role, password):
-    salt = secrets.token_hex(20)
+def register(con, name, role, password, table="members"):
+    name = name.strip()
+    # “系统”是自动操作在记录里的署名；不可见字符和路径字符会让姓名难以辨认或无法管理
+    if not name.strip(".") or not name.isprintable() or set(name) & set("/\\"):
+        raise HTTPException(400, "请填写有效姓名")
+    if name == "系统" or con.execute(
+        "SELECT 1 FROM members WHERE name=? UNION SELECT 1 FROM applicants WHERE name=?",
+        (name, name),
+    ).fetchone():
+        raise HTTPException(409, "这个姓名已被使用")
     if len(password) < 10:
         raise HTTPException(400, "密码至少需要 10 位")
-    try:
-        con.execute(
-            "INSERT INTO members VALUES(?,?,?,?)",
-            (name, role, salt, secret(password, salt)),
-        )
-    except sqlite3.IntegrityError:
-        raise HTTPException(409, "成员已存在") from None
+    salt = secrets.token_hex(20)
+    con.execute(
+        f"INSERT INTO {table} VALUES(?,?,?,?)",
+        (name, role, salt, secret(password, salt)),
+    )
+    return name
 
 
 class Credentials(BaseModel):
@@ -334,7 +345,7 @@ def session(response, name):
     token = secrets.token_urlsafe(32)
     SESSIONS[token] = (name, time.time() + 8 * 3600)
     response.set_cookie(
-        "fg_session",
+        COOKIE,
         token,
         httponly=True,
         secure=SITE.startswith("https:"),
@@ -356,9 +367,9 @@ def throttle(key):
     ATTEMPTS[key] = recent + [time.time()]
 
 
-def verify(con, name, password):
+def verify(con, name, password, table="members"):
     row = con.execute(
-        "SELECT salt,password FROM members WHERE name=?", (name,)
+        f"SELECT salt,password FROM {table} WHERE name=?", (name,)
     ).fetchone()
     return bool(row) and secrets.compare_digest(row[1], secret(password, row[0]))
 
@@ -381,15 +392,45 @@ def drop_sessions(name, keep=None):
             SESSIONS.pop(k, None)
 
 
+class Signup(BaseModel):
+    name: str = Field(min_length=1, max_length=24)
+    password: str = Field(min_length=1, max_length=128)
+    role: Literal["审核员", "编辑"] = "编辑"
+
+
+@app.post("/api/register")
+def sign_up(s: Signup, response: Response, request: Request):
+    """第一个注册的人是管理员，之后注册的人要等管理员通过。
+
+    设置了 FG_ORIGIN 的部署在启动时已有管理员，外人不会抢到第一个。
+    """
+    throttle((request.client.host if request.client else "", "", "注册"))
+    with db() as con:
+        first = not con.execute("SELECT 1 FROM members").fetchone()
+        if first:
+            name = register(con, s.name, "管理员", s.password)
+        else:
+            if con.execute("SELECT count(*) FROM applicants").fetchone()[0] >= WAITING:
+                raise HTTPException(429, "待通过的申请太多，请联系管理员")
+            register(con, s.name, s.role, s.password, "applicants")
+    if first:
+        session(response, name)
+    return {"pending": not first}
+
+
 @app.post("/api/login")
 def login(c: Credentials, response: Response, request: Request):
-    key = (request.client.host if request.client else "", c.name)
+    name = c.name.strip()
+    key = (request.client.host if request.client else "", name)
     throttle(key)
     with db() as con:
-        ok = verify(con, c.name, c.password)
+        ok = verify(con, name, c.password)
+        waiting = not ok and verify(con, name, c.password, "applicants")
+    if waiting:
+        raise HTTPException(403, "申请还没有通过，请联系管理员")
     if not ok:
-        raise HTTPException(401, "用户名或密码有误")
-    session(response, c.name)
+        raise HTTPException(401, "姓名或密码有误")
+    session(response, name)
     ATTEMPTS.pop(key, None)
     return {"ok": True}
 
@@ -403,15 +444,13 @@ class PasswordChange(BaseModel):
 @app.post("/api/password")
 def change_password(p: PasswordChange, request: Request):
     """成员修改自己的密码，并让其他设备上的登录失效。"""
-    if not team():
-        raise HTTPException(400, "单人模式未设置密码，请先在成员管理中启用团队登录。")
     name = request.state.profile["name"]
     throttle((request.client.host if request.client else "", name))
     with db() as con:
         if not verify(con, name, p.current):
             raise HTTPException(400, "当前密码有误")
         set_password(con, name, p.password)
-    drop_sessions(name, keep=request.cookies.get("fg_session"))
+    drop_sessions(name, keep=request.cookies.get(COOKIE))
     return {"ok": True}
 
 
@@ -430,8 +469,8 @@ def reset_password(name: str, p: PasswordReset):
 
 @app.post("/api/logout")
 def logout(request: Request, response: Response):
-    SESSIONS.pop(request.cookies.get("fg_session"), None)
-    response.delete_cookie("fg_session", path="/api")
+    SESSIONS.pop(request.cookies.get(COOKIE), None)
+    response.delete_cookie(COOKIE, path="/api")
     return {"ok": True}
 
 
@@ -439,27 +478,42 @@ def logout(request: Request, response: Response):
 def members():
     with db() as con:
         return [
-            dict(name=n, role=r)
-            for n, r in con.execute("SELECT name,role FROM members")
-        ] or [{"name": ADMIN, "role": "管理员"}]
+            dict(name=n, role=r, pending=bool(p))
+            for n, r, p in con.execute(
+                "SELECT name,role,1 FROM applicants UNION ALL SELECT name,role,0 FROM members"
+            )
+        ]
 
 
 @app.post("/api/members")
-def create_member(c: Credentials, response: Response):
+def create_member(c: Credentials):
     with db() as con:
-        if not team():
-            register(con, ADMIN, "管理员", c.password)
-            session(response, ADMIN)
-        else:
-            if not c.name.strip() or "/" in c.name:
-                raise HTTPException(400, "请填写有效姓名")
-            register(con, c.name.strip(), c.role, c.password)
+        register(con, c.name, c.role, c.password)
+    return members()
+
+
+class Approval(BaseModel):
+    role: Literal["审核员", "编辑"]
+
+
+@app.post("/api/members/{name}/approve")
+def approve_member(name: str, a: Approval):
+    """通过注册申请。角色由管理员最后决定，申请人填的只是意向。"""
+    with db() as con:
+        cur = con.execute(
+            "INSERT INTO members SELECT name,?,salt,password FROM applicants WHERE name=?",
+            (a.role, name),
+        )
+        if not cur.rowcount:
+            raise HTTPException(404, "未找到这份申请")
+        con.execute("DELETE FROM applicants WHERE name=?", (name,))
     return members()
 
 
 @app.delete("/api/members/{name}")
 def remove_member(name: str):
     with db() as con:
+        con.execute("DELETE FROM applicants WHERE name=?", (name,))
         con.execute("DELETE FROM members WHERE name=? AND role!=?", (name, "管理员"))
     drop_sessions(name)
     return members()
@@ -985,19 +1039,22 @@ def cli(argv=None):
     parser = argparse.ArgumentParser(prog="python -m backend.main")
     sub = parser.add_subparsers(dest="cmd", required=True)
     reset = sub.add_parser("reset-password", help="重置成员密码")
-    reset.add_argument("name", nargs="?", default=ADMIN, help="成员名，默认审核管理员")
+    reset.add_argument("name", nargs="?", help="成员名，不填则为管理员")
     args = parser.parse_args(argv)
     if not (DATA / "reviews.sqlite").exists():
         raise SystemExit(f"未找到数据库：{DATA / 'reviews.sqlite'}")
-    first = getpass.getpass("新密码（至少 10 位）：")
+    with db() as con:
+        row = con.execute("SELECT name FROM members WHERE role=?", ("管理员",)).fetchone()
+    name = args.name or (row[0] if row else ADMIN)
+    first = getpass.getpass(f"「{name}」的新密码（至少 10 位）：")
     if first != getpass.getpass("再次输入新密码："):
         raise SystemExit("两次输入不一致，未修改。")
     try:
         with db() as con:
-            set_password(con, args.name, first)
+            set_password(con, name, first)
     except HTTPException as e:
         raise SystemExit(e.detail) from None
-    print(f"已重置「{args.name}」的密码。请重启后端使旧会话失效。")
+    print(f"已重置「{name}」的密码。请重启后端使旧会话失效。")
 
 
 if __name__ == "__main__":

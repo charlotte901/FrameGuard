@@ -283,6 +283,10 @@ class Review(unittest.TestCase):
                 "X-FG-Token": self.c.get("/api/status").json()["token"],
             }
         )
+        # 每个用例都从“第一个人注册成为管理员”开始
+        self.addCleanup(api.ATTEMPTS.clear)
+        self.boss = dict(name=api.ADMIN, password="example-demo-password")
+        self.c.post("/api/register", json=self.boss)
         self.path = "/api/tasks/check"
         t = api.base("check", "测试", "新闻资讯", "cloud", e.rules())
         t.update(info={"duration": 7}, status="待复核")
@@ -332,13 +336,6 @@ class Review(unittest.TestCase):
         )
 
     def test_access(self):
-        self.assertEqual(
-            self.c.post(
-                "/api/members",
-                json={"name": "审核管理员", "password": "example-demo-password"},
-            ).status_code,
-            200,
-        )
         user = dict(name="编辑一", password="editor-test-password", role="编辑")
         self.assertEqual(self.c.post("/api/members", json=user).status_code, 200)
         self.c.post("/api/logout")
@@ -351,16 +348,75 @@ class Review(unittest.TestCase):
         self.assertEqual(self.c.get(self.path).status_code, 200)
 
     def team(self):
-        self.c.post(
-            "/api/members",
-            json={"name": "审核管理员", "password": "example-demo-password"},
-        )
         user = dict(name="审核一", password="reviewer-password", role="审核员")
         self.c.post("/api/members", json=user)
         return user
 
+    def test_register(self):
+        """第一个人成为管理员；之后的人在通过前进不来，角色由管理员决定。"""
+        with api.db() as con:
+            con.execute("DELETE FROM members")
+        self.c.cookies.clear()
+        s = self.c.get("/api/status").json()
+        self.assertEqual((s["first"], s["user"]), (True, None))
+        self.assertEqual(self.c.get("/api/tasks").status_code, 401)
+
+        def join(**kw):
+            return self.c.post("/api/register", json=dict(password="p" * 10, **kw))
+
+        for name in (" ", "..", "a/b", "零\u200b宽"):
+            self.assertEqual(join(name=name).status_code, 400, repr(name))
+        short = self.c.post("/api/register", json=dict(name="台长", password="short"))
+        self.assertEqual(short.json()["detail"], "密码至少需要 10 位")
+        self.assertEqual(join(name=" 台长 ").json(), {"pending": False})
+        s = self.c.get("/api/status").json()
+        self.assertEqual((s["first"], s["user"]), (False, {"name": "台长", "role": "管理员"}))
+
+        self.c.post("/api/logout")
+        self.assertEqual(join(name="台长").status_code, 409)
+        self.assertEqual(join(name="系统").status_code, 409)
+        self.assertEqual(join(name="小周", role="管理员").status_code, 422)
+        api.ATTEMPTS.clear()
+        self.assertEqual(join(name="小周", role="审核员").json(), {"pending": True})
+        self.assertEqual(join(name="小周").status_code, 409)
+        self.assertEqual(join(name="小吴").json(), {"pending": True})
+        self.assertEqual(self.c.get("/api/tasks").status_code, 401)
+        zhou = dict(name="小周", password="p" * 10)
+        self.assertEqual(self.c.post("/api/login", json=zhou).status_code, 403)
+        self.assertEqual(self.c.post("/api/login", json=dict(zhou, password="wrong")).status_code, 401)
+        self.assertEqual(self.c.get("/api/status").json()["applicants"], 0)
+
+        self.c.post("/api/login", json=dict(name="台长", password="p" * 10))
+        self.assertEqual(self.c.get("/api/status").json()["applicants"], 2)
+        self.assertIn(dict(name="小周", role="审核员", pending=True), self.c.get("/api/members").json())
+        path = "/api/members/小周/approve"
+        self.assertEqual(self.c.post(path, json=dict(role="管理员")).status_code, 422)
+        self.assertEqual(self.c.post(path, json=dict(role="编辑")).status_code, 200)
+        self.assertEqual(self.c.post(path, json=dict(role="编辑")).status_code, 404)
+        self.c.delete("/api/members/小吴")
+        self.assertEqual(self.c.get("/api/status").json()["applicants"], 0)
+
+        self.c.post("/api/logout")
+        self.assertEqual(self.c.post("/api/login", json=dict(zhou, name=" 小周 ")).status_code, 200)
+        self.assertEqual(self.c.get("/api/status").json()["user"], {"name": "小周", "role": "编辑"})
+        self.assertEqual(self.c.post("/api/members/x/approve", json=dict(role="编辑")).status_code, 403)
+        self.c.post("/api/logout")
+        self.assertEqual(self.c.post("/api/login", json=dict(name="小吴", password="p" * 10)).status_code, 401)
+
+    def test_register_limits(self):
+        self.c.post("/api/logout")
+        body = dict(password="p" * 10)
+        codes = [
+            self.c.post("/api/register", json=dict(body, name=f"申请{i}")).status_code
+            for i in range(11)
+        ]
+        self.assertEqual((codes[0], codes[-1]), (200, 429))
+        api.ATTEMPTS.clear()
+        with patch.object(api, "WAITING", 5):
+            r = self.c.post("/api/register", json=dict(body, name="又一个"))
+        self.assertEqual((r.status_code, r.json()["detail"]), (429, "待通过的申请太多，请联系管理员"))
+
     def test_login_throttle(self):
-        self.addCleanup(api.ATTEMPTS.clear)
         user = self.team()
         self.c.post("/api/logout")
         wrong = dict(name="审核一", password="not-the-password")
@@ -372,7 +428,6 @@ class Review(unittest.TestCase):
         self.assertEqual(self.c.post("/api/login", json=user).status_code, 429)
 
     def test_password_change(self):
-        self.addCleanup(api.ATTEMPTS.clear)
         user = self.team()
         self.c.post("/api/logout")
         self.c.post("/api/login", json=user)
@@ -403,11 +458,10 @@ class Review(unittest.TestCase):
         )
 
     def test_admin_reset(self):
-        self.addCleanup(api.ATTEMPTS.clear)
         user = self.team()
         self.c.post("/api/logout")
         self.c.post("/api/login", json=user)
-        reviewer = self.c.cookies.get("fg_session")
+        reviewer = self.c.cookies.get(api.COOKIE)
         self.c.post("/api/logout")
         admin = dict(name="审核管理员", password="example-demo-password")
         self.c.post("/api/login", json=admin)
@@ -518,7 +572,6 @@ class Review(unittest.TestCase):
             self.assertEqual(os.environ["DEEPSEEK_API_KEY"], "sk-good-key-abcd")
             self.assertTrue(self.c.get("/api/status").json()["configured"])
             # 非管理员不能读写密钥
-            self.c.post("/api/members", json={"name": "审核管理员", "password": "example-demo-password"})
             user = dict(name="审核二", password="reviewer-password", role="审核员")
             self.c.post("/api/members", json=user)
             self.c.post("/api/logout")
