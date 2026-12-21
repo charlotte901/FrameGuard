@@ -4,10 +4,13 @@ import asyncio
 import collections
 import hashlib
 import json
+import logging
 import os
+import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 import uuid
@@ -16,6 +19,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -42,6 +46,7 @@ ADMIN = "审核管理员"
 COOKIE = f"fg_session_{API_PORT}"
 WAITING = 50  # 待通过申请的上限，防止被人反复注册塞满
 
+log = logging.getLogger("frameguard")
 lock = threading.RLock()
 workers = ThreadPoolExecutor(1)
 TOKEN = secrets.token_urlsafe(24)
@@ -53,6 +58,7 @@ FEED = collections.deque(maxlen=500)
 feed_lock = threading.Lock()
 SEQ = 0
 STREAM_SECONDS = 300  # 单条连接最长保持时间，到期后浏览器按 retry 自动重连
+BEAT_SECONDS = 15  # 心跳间隔，同时核对登录是否仍有效
 
 
 def publish(payload):
@@ -76,6 +82,10 @@ def db():
                 yield con
         finally:
             con.close()
+
+
+def clock(sec):
+    return f"{int(sec // 60):02d}:{int(sec % 60):02d}"
 
 
 def now():
@@ -139,6 +149,8 @@ def base(tid, title, kind, mode, active):
 
 
 def process(tid):
+    """后台初筛一部片子。原因能说清的写进任务，说不清的把堆栈留在日志里。"""
+
     def progress(percent, stage):
         with db() as con:
             t = read(con, tid)
@@ -154,18 +166,20 @@ def process(tid):
         with db() as con:
             t = read(con, tid)
             t.update(**result, status="待复核", percent=100, stage="初筛完成")
-            save(con, t, f"完成初筛，标记 {len(t['risks'])} 个疑点")
-    except Exception as e:
-        msg = (
-            str(e)
-            if type(e) is ValueError
-            and str(e).startswith(("无法", "支持", "视频", "没有"))
-            else "处理异常，请检查视频编码、时长及本机剩余空间。"
-        )
-        with db() as con:
-            t = read(con, tid)
-            t.update(status="失败", stage=msg)
-            save(con, t, msg)
+            save(con, t, f"完成初筛，发现 {len(t['risks'])} 处疑点")
+        return
+    except engine.Problem as e:
+        msg = str(e)
+    except subprocess.TimeoutExpired:
+        log.warning("初筛超时 %s", tid)
+        msg = "处理超时，请缩短或压缩视频后重新送审。"
+    except Exception:
+        log.exception("初筛出错 %s", tid)
+        msg = "处理出错，请检查视频是否完整、磁盘空间是否充足。"
+    with db() as con:
+        t = read(con, tid)
+        t.update(status="失败", stage=msg)
+        save(con, t, "初筛失败：" + msg)
 
 
 def migrate_rules(con):
@@ -222,7 +236,6 @@ async def lifespan(app):
 
 
 app = FastAPI(title="帧鉴 · 审核 API", version="1.0.0", lifespan=lifespan)
-from urllib.parse import urlparse
 
 app.add_middleware(
     TrustedHostMiddleware,
@@ -244,7 +257,8 @@ async def local_only(request: Request, call_next):
         if origin not in ORIGINS or not secrets.compare_digest(
             request.headers.get("x-fg-token", ""), TOKEN
         ):
-            return JSONResponse({"detail": "会话已更新，请刷新页面"}, 403)
+            # 平台重启后令牌会换新，前端据 code 取新令牌重发
+            return JSONResponse({"detail": "页面已过期，请刷新", "code": "stale"}, 403)
         if int(request.headers.get("content-length", "0")) > LIMIT + 2 * 1024**2:
             return JSONResponse({"detail": "文件超过大小限制"}, 413)
     profile = identity(request)
@@ -266,7 +280,7 @@ async def local_only(request: Request, call_next):
             return JSONResponse({"detail": "请由审核员提交复核决定"}, 403)
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Cache-Control"] = "private, no-store"
+    response.headers.setdefault("Cache-Control", "private, no-store")
     return response
 
 
@@ -363,7 +377,7 @@ def throttle(key):
         ATTEMPTS.pop(k, None)
     recent = [t for t in ATTEMPTS.get(key, []) if t > cutoff]
     if len(recent) > 10:
-        raise HTTPException(429, "请一分钟后再试")
+        raise HTTPException(429, "尝试次数过多，请一分钟后再试")
     ATTEMPTS[key] = recent + [time.time()]
 
 
@@ -510,6 +524,18 @@ def approve_member(name: str, a: Approval):
     return members()
 
 
+@app.patch("/api/members/{name}")
+def change_role(name: str, a: Approval):
+    """调整成员角色，立即生效，不必移除后重新添加。"""
+    with db() as con:
+        cur = con.execute(
+            "UPDATE members SET role=? WHERE name=? AND role!=?", (a.role, name, "管理员")
+        )
+        if not cur.rowcount:
+            raise HTTPException(404, "未找到该成员")
+    return members()
+
+
 @app.delete("/api/members/{name}")
 def remove_member(name: str):
     with db() as con:
@@ -527,14 +553,19 @@ class Question(BaseModel):
 def ask(tid: str, q: Question):
     t = detail(tid)
     if not t["info"]:
-        raise HTTPException(400, "分析尚未完成")
+        raise HTTPException(400, "初筛还没有完成")
+    if not engine.key():
+        raise HTTPException(503, "还没有配置 DeepSeek 密钥。")
+    why = "请稍后重试"
     try:
         answer = engine.consult(t, q.question)
         if answer:
             return {"answer": answer}
-    except (RuntimeError, KeyError, ValueError, IndexError, AttributeError):
-        pass
-    raise HTTPException(502, "助手暂时不可用，请稍后重试。")
+    except RuntimeError as e:
+        why = str(e)  # 固定文案：密钥无效、余额不足、请求过于频繁等，不含请求内容
+    except (KeyError, ValueError, IndexError, AttributeError, TypeError):
+        log.exception("提问的响应格式异常")
+    raise HTTPException(502, f"没有得到回答：{why}。")
 
 
 @app.get("/api/tasks")
@@ -596,9 +627,7 @@ def detail(tid: str):
 
 
 @app.get("/api/media/{tid}/{name}")
-def media(tid: str, name: str):
-    import re
-
+def media(tid: str, name: str, request: Request):
     if not re.fullmatch("[0-9a-f]{32}", tid) or not re.fullmatch(
         r"video\.mp4|[fm]\d\d\.jpg", name
     ):
@@ -606,14 +635,21 @@ def media(tid: str, name: str):
     path = DATA / tid / name
     if not path.is_file():
         raise HTTPException(404, "未找到媒体")
-    return FileResponse(path)
+    if name.endswith(".mp4"):
+        return FileResponse(path)
+    # 抽帧不会再变。每次仍来核对登录，但没变就不重传，片单和时间线不用反复下载。
+    st = path.stat()
+    head = {"ETag": f'"{st.st_mtime_ns:x}-{st.st_size:x}"', "Cache-Control": "private, no-cache"}
+    if request.headers.get("if-none-match") == head["ETag"]:
+        return Response(status_code=304, headers=head)
+    return FileResponse(path, headers=head)
 
 
 def queue(tid, title, kind, mode, subs, actor, parent=None):
     with db() as con:
         t = base(tid, title.strip() or "未命名素材", kind, mode, current_rules(con))
         t.update(subtitles=subs, parent=parent)
-        save(con, t, "从原任务重新初筛" if parent else "上传视频，创建初筛任务", actor)
+        save(con, t, "重新初筛" if parent else "送审", actor)
     workers.submit(process, tid)
     return t
 
@@ -628,11 +664,11 @@ def create(
     subtitles: str = Form("", max_length=120000),
 ):
     if mode == "cloud" and not engine.key():
-        raise HTTPException(503, "未配置 DeepSeek 密钥。可改用本地快速初筛，或配置密钥后重启后端。")
+        raise HTTPException(503, "还没有配置 DeepSeek 密钥，请先配置，或改用本机初筛。")
     if kind not in engine.GUIDES:
         raise HTTPException(400, "未知节目类型")
     if not file.size or file.size > LIMIT:
-        raise HTTPException(400, "请上传小于 500 MB 的有效视频。")
+        raise HTTPException(400, "请选择 500 MB 以内的视频。")
     tid = uuid.uuid4().hex
     folder = DATA / tid
     folder.mkdir()
@@ -644,7 +680,7 @@ def create(
     except Exception as e:
         shutil.rmtree(folder)
         raise HTTPException(
-            400, str(e) if isinstance(e, ValueError) else "视频读取失败。"
+            400, str(e) if isinstance(e, engine.Problem) else "视频读取失败。"
         ) from None
     return queue(tid, title, kind, mode, subtitles, request.state.profile["name"])
 
@@ -656,7 +692,7 @@ def retry(tid: str, request: Request):
         parent = read(con, tid)
         mode = parent.get("mode", "cloud")
         if mode == "cloud" and not engine.key():
-            raise HTTPException(503, "请先配置 DeepSeek 密钥。")
+            raise HTTPException(503, "还没有配置 DeepSeek 密钥。")
         source = DATA / tid / "source"
         (DATA / uid).mkdir()
         try:
@@ -694,16 +730,16 @@ def change(tid: str, a: Action, request: Request):
     with db() as con:
         t = read(con, tid)
         if t["version"] != a.version:
-            raise HTTPException(409, "任务已有更新，请刷新后重试。")
+            raise HTTPException(409, "其他人刚更新过这部片子，请刷新后重试。")
         if t["status"] != "待复核":
-            raise HTTPException(409, "任务当前不可修改。")
+            raise HTTPException(409, "这部片子已归档，不能再改。")
         if a.action == "mark":
             if (
                 not 0 <= a.start < a.end <= t["info"]["duration"]
                 or not a.title
                 or not a.note
             ):
-                raise HTTPException(400, "请完整填写风险名称与描述，并检查起止时间。")
+                raise HTTPException(400, "请填写疑点和描述，并检查起止时间。")
             r = engine.item(
                 a.start,
                 a.end,
@@ -711,34 +747,42 @@ def change(tid: str, a: Action, request: Request):
                 a.title,
                 a.level,
                 a.note,
-                "请结合原片复核。",
+                "",
                 a.actor,
             )
             r["id"] = uuid.uuid4().hex
             t["risks"].append(r)
             t["risks"].sort(key=lambda x: x["start"])
-            event = f"在 {a.start:.2f} 秒添加「{a.title}」"
+            event = f"标注「{a.title}」{clock(a.start)}"
         elif a.action == "resolve":
             r = next((r for r in t["risks"] if r["id"] == a.risk), None)
             if not r or a.decision not in ("确认风险", "排除风险", "待复核"):
                 raise HTTPException(400, "无效的复核结果。")
             r.update(decision=a.decision, reviewer=a.actor, note=a.note, reviewed=now())
-            event = f"{r['start']:.2f} 秒「{r['title']}」{a.decision} {a.note}".strip()
+            verb = {"确认风险": "确认", "排除风险": "排除", "待复核": "撤销处置"}[a.decision]
+            event = f"{verb}「{r['title']}」{clock(r['start'])}" + (f"，{a.note}" if a.note else "")
         elif a.action == "submit":
             if any(r["decision"] == "待复核" for r in t["risks"]):
-                raise HTTPException(409, "请先复核所有风险项。")
+                raise HTTPException(409, "还有疑点没有处置。")
             if a.decision not in ("复核通过", "退回修改", "提请复审") or not a.note:
                 raise HTTPException(400, "请选择审核结论并填写意见。")
+            if (
+                a.decision != "提请复审"
+                and t.get("escalated")
+                and t.get("escalator") == a.actor
+                and request.state.profile["role"] != "管理员"
+            ):
+                raise HTTPException(409, "这部片子由你提请复审，请其他审核员给出结论。")
             if a.decision == "复核通过" and t["info"].get("incomplete"):
-                raise HTTPException(409, "云端结果不完整，请提请复审或重新初筛。")
+                raise HTTPException(409, "云端分析不完整，不能直接通过，请提请复审或重新初筛。")
             if a.decision == "复核通过" and any(
                 r["decision"] == "确认风险" for r in t["risks"]
             ):
-                raise HTTPException(409, "存在已确认风险，请选择退回修改或提请复审。")
+                raise HTTPException(409, "有已确认的疑点，请退回修改或提请复审。")
             if a.decision == "提请复审":
                 t["escalated"] = True
                 t["escalator"] = a.actor
-                save(con, t, "提请复审 · " + a.note, a.actor)
+                save(con, t, "提请复审，" + a.note, a.actor)
                 return t
             t.update(
                 report=dict(
@@ -746,9 +790,7 @@ def change(tid: str, a: Action, request: Request):
                 ),
                 status="已归档",
             )
-            event = "提交复核 · " + a.decision
-        else:
-            raise HTTPException(400, "仅可重置演示样片。")
+            event = f"提交结论：{a.decision}，{a.note}"
         save(con, t, event, a.actor)
         return t
 
@@ -758,9 +800,11 @@ def delete(tid: str):
     with db() as con:
         t = read(con, tid)
         if t["status"] in ("初筛中", "排队中"):
-            raise HTTPException(409, "当前任务不能删除。")
+            raise HTTPException(409, "初筛还在进行，完成后才能删除。")
         try:
             shutil.rmtree(DATA / tid)
+        except FileNotFoundError:
+            pass  # 文件夹已被手动删掉时，仍要能删除这条记录
         except OSError:
             raise HTTPException(409, "请关闭正在播放该素材的窗口后重试。") from None
         con.execute("DELETE FROM tasks WHERE id=?", (tid,))
@@ -834,7 +878,7 @@ class Demo(BaseModel):
 def load_demo(d: Demo, request: Request):
     """现场合成演示样片并创建初筛任务，答辩或断网时也能完整演示流程。"""
     if d.mode == "cloud" and not engine.key():
-        raise HTTPException(503, "未配置 DeepSeek 密钥，请选择本地快速初筛。")
+        raise HTTPException(503, "还没有配置 DeepSeek 密钥，请先配置，或改用本机初筛。")
     tid = uuid.uuid4().hex
     folder = DATA / tid
     folder.mkdir()
@@ -871,7 +915,9 @@ async def events(request: Request):
             for n, payload in items:
                 yield f"id: {n}\nevent: task\ndata: {dump(payload)}\n\n"
             seq = latest
-            if time.monotonic() - beat >= 15:
+            if time.monotonic() - beat >= BEAT_SECONDS:
+                if not identity(request):  # 已退出或被移除的成员不再收到推送
+                    break
                 yield ": ping\n\n"
                 beat = time.monotonic()
             await asyncio.sleep(0.5)
@@ -894,7 +940,7 @@ def seconds(a, b):
 def field_comparisons():
     with db() as con:
         tasks = [json.loads(x[0]) for x in con.execute("SELECT body FROM tasks")]
-    return engine.field.comparisons(DATA,tasks)
+    return engine.field.comparisons(DATA, tasks)
 
 
 @app.get("/api/stats")
@@ -918,9 +964,10 @@ def stats():
         for r in t["risks"]:
             levels[r["level"]] += 1
             titles[r["title"]] += 1
-            dimensions[r.get("dimension","未分类")] += 1
+            manual = r["source"] == "人工"
+            dimensions[r.get("dimension") or ("人工标注" if manual else "未分类")] += 1
             # 人工标注的 by 是标注人姓名，统一归为「人工标注」来源。
-            names = ["人工标注"] if r["source"] == "人工" else r["by"].split(" + ")
+            names = ["人工标注"] if manual else r["by"].split(" + ")
             for name in names:
                 e = engines.setdefault(name, dict(total=0, confirmed=0, excluded=0))
                 e["total"] += 1
@@ -928,12 +975,8 @@ def stats():
                     e["confirmed"] += 1
                 elif r["decision"] == "排除风险":
                     e["excluded"] += 1
-        created = next(
-            (e["time"] for e in t["events"] if "创建初筛任务" in e["action"] or "重新初筛" in e["action"]),
-            t["created"],
-        )
         done = next((e["time"] for e in t["events"] if e["action"].startswith("完成初筛")), None)
-        cost = info.get("processingSeconds", seconds(created, done) if done else None)
+        cost = info.get("processingSeconds", seconds(t["created"], done) if done else None)
         if cost is not None:
             analysis.append(cost)
             if info.get("duration"):
@@ -995,9 +1038,13 @@ def store_rules(con, rows):
 def add_rule(rule: Rule):
     with db() as con:
         rows = current_rules(con)
-        keys = [s.strip() for s in rule.keywords.split("|") if s.strip()]
-        if not keys or len(rows) >= 60 or any(r["name"] == rule.name for r in rows):
-            raise HTTPException(400, "请输入有效关键词和未使用的名称。规则最多 60 条。")
+        keys = [s.strip() for s in re.split(r"[|｜、，,;；\n]", rule.keywords) if s.strip()]
+        if not keys:
+            raise HTTPException(400, "请填写至少一个关键词。")
+        if any(r["name"] == rule.name for r in rows):
+            raise HTTPException(400, f"已有名为“{rule.name}”的规则。")
+        if len(rows) >= 60:
+            raise HTTPException(400, "规则最多 60 条，请先删除不用的。")
         data = rule.model_dump()
         data.update(
             id=uuid.uuid4().hex,

@@ -52,6 +52,40 @@ class Rules(unittest.TestCase):
         self.assertIn("规则", results[0]["by"])
         self.assertEqual(results[1]["by"], "DeepSeek")
 
+    def test_pii(self):
+        """号码前后还有别的数字、用汉字读出、分段书写都要能找到；长串编号不误报。"""
+        for text in (
+            "订购热线 138 0013 8000，名额有限",
+            "电话 13800138000 12 号楼",
+            "拨打 138-0013-8000 100 元起",
+            "一三八零零一三八零零零",
+            "幺三八 零零幺三 八零零零",
+            "身份证 11010119900307123X",
+        ):
+            self.assertTrue(e.pii(text), text)
+        for text in ("2026 年 12 月 21 日", "订单 2026122100011380013800012", "全场 1299 元", "一三五不开放"):
+            self.assertFalse(e.pii(text), text)
+
+    def test_request_retry(self):
+        """临时故障会重试；已发出却超时的不重发，避免重复计费。"""
+        import httpx
+
+        req = httpx.Request("POST", "https://example.invalid")
+        busy, ok = httpx.Response(429, request=req), httpx.Response(200, json={"a": 1}, request=req)
+        with patch.object(e, "RETRY_WAIT", 0):
+            with patch.object(httpx, "post", side_effect=[busy, httpx.ConnectError("x"), ok]) as post:
+                self.assertEqual(e.request("/x"), {"a": 1})
+                self.assertEqual(post.call_count, 3)
+            with patch.object(httpx, "post", return_value=busy) as post:
+                with self.assertRaisesRegex(RuntimeError, "请求过于频繁"):
+                    e.request("/x")
+                self.assertEqual(post.call_count, 3)
+            for once in (httpx.ReadTimeout("x"), httpx.Response(402, request=req)):
+                with patch.object(httpx, "post", side_effect=[once]) as post:
+                    with self.assertRaises(RuntimeError):
+                        e.request("/x")
+                    self.assertEqual(post.call_count, 1)
+
     def test_quality(self):
         result = e.detect(
             [],
@@ -546,6 +580,7 @@ class Review(unittest.TestCase):
         s = self.c.get("/api/stats").json()
         self.assertEqual(s["tasks"], 1)
         self.assertEqual(s["engines"]["人工标注"], dict(total=2, confirmed=1, excluded=1, precision=0.5, decided=2))
+        self.assertEqual(s["dimensions"].get("人工标注"), 2)
         self.assertEqual(s["levels"]["中"], 2)
 
     def test_key_settings(self):
@@ -604,6 +639,13 @@ class Review(unittest.TestCase):
         self.assertEqual(len(self.c.get(self.path).json()["rules"]), len(e.rules()))
         self.assertEqual(len(self.c.delete("/api/rules/" + rid).json()), len(e.rules()))
 
+    def test_rule_input(self):
+        rule = dict(name="测试词", keywords="特效、速效，神效 | 奇效", level="中", tip="核对依据")
+        self.assertEqual(self.c.post("/api/rules", json=rule).json()[-1]["keywords"], "特效|速效|神效|奇效")
+        self.assertIn("已有名为", self.c.post("/api/rules", json=rule).json()["detail"])
+        blank = dict(rule, name="空", keywords="、，|")
+        self.assertIn("至少一个", self.c.post("/api/rules", json=blank).json()["detail"])
+
     def test_untrusted(self):
         self.assertEqual(
             self.c.get(
@@ -612,7 +654,7 @@ class Review(unittest.TestCase):
             403,
         )
         self.assertEqual(
-            self.c.delete(self.path, headers={"X-FG-Token": "bad"}).status_code, 403
+            self.c.delete(self.path, headers={"X-FG-Token": "bad"}).json()["code"], "stale"
         )
         r = self.c.post(
             "/api/tasks",
@@ -621,6 +663,74 @@ class Review(unittest.TestCase):
         )
         self.assertEqual(r.status_code, 400)
         self.assertEqual(self.c.get("/api/media/check/source").status_code, 404)
+
+    def test_escalation(self):
+        """提请复审的人不能自己给出结论，要换人；管理员不受限，避免一个人时卡住。"""
+        user = self.team()
+        self.c.post("/api/logout")
+        self.c.post("/api/login", json=user)
+        self.assertEqual(self.act(1, "submit", decision="提请复审", note="拿不准").status_code, 200)
+        r = self.act(2, "submit", decision="复核通过", note="通过")
+        self.assertEqual((r.status_code, "其他审核员" in r.json()["detail"]), (409, True))
+        self.c.post("/api/logout")
+        self.c.post("/api/login", json=self.boss)
+        r = self.act(2, "submit", decision="复核通过", note="可以播出")
+        self.assertEqual(r.json()["events"][-1]["action"], "提交结论：复核通过，可以播出")
+
+    def test_role_change(self):
+        user = self.team()
+        path = "/api/members/审核一"
+        self.assertEqual(self.c.patch(path, json=dict(role="编辑")).status_code, 200)
+        self.assertEqual(self.c.patch("/api/members/" + api.ADMIN, json=dict(role="编辑")).status_code, 404)
+        self.c.post("/api/logout")
+        self.c.post("/api/login", json=user)
+        self.assertEqual(self.act(1, "submit", decision="提请复审", note="x").status_code, 403)
+        self.assertEqual(self.c.patch(path, json=dict(role="审核员")).status_code, 403)
+
+    def test_ask_reason(self):
+        with api.db() as con:
+            t = api.read(con, "check")
+            api.save(con, t)
+        q = dict(question="有什么问题")
+        with patch.object(e, "consult", side_effect=RuntimeError("余额不足")):
+            r = self.c.post(self.path + "/ask", json=q)
+        self.assertEqual((r.status_code, r.json()["detail"]), (502, "没有得到回答：余额不足。"))
+        with patch.object(e, "consult", side_effect=KeyError("choices")), self.assertLogs("frameguard"):
+            r = self.c.post(self.path + "/ask", json=q)
+        self.assertEqual(r.json()["detail"], "没有得到回答：请稍后重试。")
+
+    def test_process_failure(self):
+        """说得清的原因给用户看，说不清的写日志，两种都不能卡在初筛中。"""
+        with api.db() as con:
+            api.save(con, api.base("bad", "测试", "新闻资讯", "local", e.rules()))
+        for error, text in (
+            (e.Problem("无法解码视频"), "无法解码视频"),
+            (ValueError("invalid json"), "处理出错"),
+            (OSError("disk full"), "处理出错"),
+        ):
+            with patch.object(e, "analyze", side_effect=error):
+                if isinstance(error, e.Problem):
+                    api.process("bad")
+                else:
+                    with self.assertLogs("frameguard", "ERROR"):
+                        api.process("bad")
+            t = self.c.get("/api/tasks/bad").json()
+            self.assertEqual((t["status"], t["stage"].startswith(text)), ("失败", True))
+        # 文件夹已不在时仍能删除记录
+        self.assertEqual(self.c.delete("/api/tasks/bad").status_code, 200)
+        self.assertEqual(self.c.get("/api/tasks/bad").status_code, 404)
+
+    def test_media_cache(self):
+        tid = "a" * 32
+        (api.DATA / tid).mkdir()
+        (api.DATA / tid / "f01.jpg").write_bytes(b"jpg")
+        url = f"/api/media/{tid}/f01.jpg"
+        r = self.c.get(url)
+        self.assertEqual((r.status_code, r.headers["cache-control"]), (200, "private, no-cache"))
+        again = {"If-None-Match": r.headers["etag"]}
+        self.assertEqual(self.c.get(url, headers=again).status_code, 304)
+        self.c.post("/api/logout")
+        self.assertEqual(self.c.get(url, headers=again).status_code, 401)
 
     def test_incomplete(self):
         with api.db() as con:

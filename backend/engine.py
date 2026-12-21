@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,6 +24,12 @@ FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
 API = "https://api.deepseek.com"
 LEVELS = ("高", "中", "低")
+
+
+class Problem(ValueError):
+    """能直接告诉用户的原因。其余异常只写日志，界面上给通用说明。"""
+
+
 # (固定编号, 名称, 级别, 关键词或说明, 建议, 检测方式)
 # 编号写入规则库和任务快照，调整顺序或新增内置规则时不要改动已有编号。
 # 检测方式：keyword 关键词匹配；pii 手机号与身份证号；black 黑场；silence 静音；
@@ -172,7 +179,7 @@ def run(args, timeout=240, check=True):
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if check and p.returncode:
-        raise ValueError("无法解码视频，请检查文件是否完整或转为 H.264 MP4。")
+        raise Problem("无法解码视频，请检查文件是否完整或转为 H.264 MP4。")
     return p.stdout, p.stderr.decode("utf-8", errors="replace")
 
 
@@ -184,7 +191,7 @@ def probe(path):
     elif header[:4] == b"\x1aE\xdf\xa3":
         fmt = "matroska"
     else:
-        raise ValueError("视频格式不受支持，需为 MP4、MOV、MKV 或 WebM 容器。")
+        raise Problem("视频格式不受支持，需为 MP4、MOV、MKV 或 WebM 容器。")
     args = ["-protocol_whitelist", "file", "-f", fmt, "-i", path]
     log = run(args, 15, False)[1]
     dur = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", log)
@@ -194,12 +201,12 @@ def probe(path):
     size = re.search(r" (\d{2,5})x(\d{2,5})\b", video)
     rate = re.search(r"([\d.]+) fps", video)
     if not dur or not size:
-        raise ValueError("无法读取视频时长或画面尺寸，请检查是否包含有效视频轨道。")
+        raise Problem("无法读取视频时长或画面尺寸，请检查是否包含有效视频轨道。")
     h, m, s = map(float, dur.groups())
     duration = h * 3600 + m * 60 + s
     w, h = map(int, size.groups())
     if not 0.5 <= duration <= 900 or w * h > 4096 * 2160:
-        raise ValueError("支持时长 0.5 秒至 15 分钟、分辨率不超过 4096 × 2160 的视频。")
+        raise Problem("支持时长 0.5 秒至 15 分钟、分辨率不超过 4096 × 2160 的视频。")
     return dict(
         duration=duration,
         width=w,
@@ -320,9 +327,7 @@ def subtitles(text, duration):
         if body and 0 <= a < b and a < duration:
             cues.append([a, min(b, duration), "字幕", body[:500]])
     if not cues:
-        raise ValueError(
-            "没有有效的字幕时间码，请使用与视频对应的 UTF-8 SRT 或 VTT 字幕。"
-        )
+        raise Problem("字幕里没有与视频对应的时间码，请检查 SRT 或 VTT 文件。")
     return cues
 
 
@@ -489,6 +494,22 @@ def aigc_status(implicit, explicit, mode):
     )
 
 
+# 语音转写常把号码写成汉字，字幕里常用空格或短横分段。
+SPOKEN = str.maketrans("零〇一幺二三四五六七八九", "001123456789")
+GAP = r"[\s-]{0,2}"
+PHONE = re.compile(rf"(?<!\d)1{GAP}[3-9](?:{GAP}\d){{9}}(?!\d)")
+IDCARD = re.compile(rf"(?<!\d)[1-9](?:{GAP}\d){{16}}{GAP}[\dXx](?!\d)")
+
+
+def pii(text):
+    """文字里是否有手机号或身份证号。
+
+    不能先删掉空格再匹配：号码后面紧跟别的数字（如“138 0013 8000 100 元”）会连成一串而漏报。
+    """
+    text = text.translate(SPOKEN)
+    return bool(PHONE.search(text) or IDCARD.search(text))
+
+
 def detect(texts, log, active, duration, aigc=None):
     """按启用的规则生成风险项。log 可以是滤镜日志，也可以是 measure() 的结果。"""
     qc = log if isinstance(log, dict) else measure(log, duration)
@@ -553,10 +574,7 @@ def detect(texts, log, active, duration, aigc=None):
         else:
             for a, b, src, text in texts:
                 if check == "pii":
-                    found = re.search(
-                        r"(?<!\d)(?:1[3-9]\d{9}|\d{17}[\dXx])(?!\d)",
-                        re.sub(r"[\s-]", "", text),
-                    )
+                    found = pii(text)
                 else:
                     found = any(
                         key.lower() in text.lower()
@@ -663,11 +681,27 @@ class Rejected(RuntimeError):
         self.detail = detail
 
 
+RETRY_WAIT = 1.5  # 秒，每次翻倍
+
+
+def post(path, **kw):
+    """限流、服务端临时故障和连接失败时重试两次；已发出但超时的请求不重发，避免重复计费。"""
+    for attempt in range(3):
+        try:
+            res = httpx.post(
+                API + path, headers={"Authorization": "Bearer " + key()}, timeout=95, **kw
+            )
+            if res.status_code not in (429, 500, 502, 503) or attempt == 2:
+                return res
+        except httpx.ConnectError:
+            if attempt == 2:
+                raise
+        time.sleep(RETRY_WAIT * 2**attempt)
+
+
 def request(path, **kw):
     try:
-        res = httpx.post(
-            API + path, headers={"Authorization": "Bearer " + key()}, timeout=95, **kw
-        )
+        res = post(path, **kw)
         res.raise_for_status()
         return res.json()
     except httpx.HTTPStatusError as e:
@@ -954,14 +988,11 @@ def consolidate(hits):
     return merged
 
 
-MODES = {"cloud": "云端智能初筛", "local": "本地快速初筛"}
-
-
 def analyze(folder, task, progress):
     """完整初筛流程。cloud 调用 DeepSeek；local 只用本机规则与质检，可离线运行。"""
     mode = task.get("mode", "cloud")
     if mode == "cloud" and not key():
-        raise ValueError("无法连接 DeepSeek，请先配置密钥，或改用本地快速初筛。")
+        raise Problem("还没有配置 DeepSeek 密钥，请先配置，或改用本机初筛。")
     progress(8, "正在校验并转码")
     info = normalize(folder, folder / "source")
     progress(30, "提取关键帧、波形，测量响度与画面指标")
@@ -992,8 +1023,7 @@ def analyze(folder, task, progress):
     else:
         info["model"] = "本地规则引擎"
         warnings.append(
-            "本地快速初筛未调用云端：未转写语音、未分析画面语义，"
-            "结论仅基于外挂字幕、规则库与技术质检，请完整审看原片。"
+            "本机初筛没有转写语音，也没有分析画面内容，请看完全片。"
         )
         if not pcm:
             warnings.append("未检测到音轨。")
@@ -1055,7 +1085,7 @@ def analyze(folder, task, progress):
                     warnings.append("已停止后续云端分析。")
                     break
         if info["aiBatches"] == 0:
-            raise ValueError("无法完成云端研判。" + (warnings[-1] if warnings else ""))
+            raise Problem("云端没有给出结果。" + (warnings[-1] if warnings else ""))
     info["aigc"] = aigc = aigc_status(implicit, explicit_labels(texts) + labels, mode)
     if aigc["status"] == "仅有显式标识":
         warnings.append("内容声明含 AI 生成合成，但原片元数据未见隐式标识，传播前请核验来源。")

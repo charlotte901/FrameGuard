@@ -26,6 +26,7 @@ CATEGORIES = {
     "音画信息矛盾": 6,
 }
 CONTEXT_RULES = {"夸大功效承诺", "投资收益承诺", "绝对化表述", "信息来源存疑"}
+CONTEXT_IDS = {"1", "2", "3", "4"}  # 上面四条内置规则的固定编号，见 engine.BUILTINS
 TECH_RULES = {"black", "silence", "loudness", "truepeak", "freeze"}
 CONTEXT_CUE = re.compile(
     r"切勿|警惕|不要相信|不可轻信|别信|不要轻信|谨防|诈骗|骗局|虚假宣传|辟谣|谣言|不应相信|并不保证|不承诺|不保证"
@@ -69,7 +70,7 @@ def annotate_rule(hit, rule, check):
     elif check == "pii":
         hit["reason"] = "连续数字与证件或手机号格式相符，需核实公开必要性及授权。"
     else:
-        hit["reason"] = "触发条件：" + rule["keywords"]
+        hit["reason"] = rule["keywords"]
 
 
 def extra_refs(raw, batch, ref):
@@ -103,7 +104,7 @@ def key(a, b, src, txt):
 def candidates(hits):
     result = {}
     for r in hits:
-        if r.get("ruleId") in {"1", "2", "3", "4"} and r["title"] in CONTEXT_RULES:
+        if r.get("ruleId") in CONTEXT_IDS and r["title"] in CONTEXT_RULES:
             result.setdefault(
                 key(r["start"], r["end"], r["source"], r["evidence"]), []
             ).append(r["title"])
@@ -146,7 +147,7 @@ def apply_context(local, model, notes, incomplete):
         matches = [
             (v, why) for idx, title, v, why in notes if idx == k and title == r["title"]
         ]
-        if len(matches) != 1 or r.get("ruleId") not in {"1", "2", "3", "4"}:
+        if len(matches) != 1 or r.get("ruleId") not in CONTEXT_IDS:
             continue
         v, why = matches[0]
         r.update(context=v, contextReason=why, originalLevel=r["level"])
