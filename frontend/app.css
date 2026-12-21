@@ -821,8 +821,37 @@ main.wait {
 /* 审看：左画面，右场记 */
 main.detail:not(.wait) {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(380px, 31vw, 480px);
+  /* 中间一列是分隔线；--log 由拖动写入，两边各留够控件的宽度 */
+  grid-template-columns:
+    minmax(0, 1fr) 0
+    clamp(340px, var(--log, clamp(380px, 31vw, 480px)), 100% - 520px);
   height: calc(100dvh - var(--bar));
+}
+.split {
+  position: relative;
+  z-index: 2;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  outline: 0;
+}
+.split::before {
+  content: "";
+  position: absolute;
+  inset: 0 -7px;
+}
+.split::after {
+  content: "";
+  position: absolute;
+  top: calc(50% - 18px);
+  left: -1px;
+  width: 3px;
+  height: 36px;
+  background: var(--ink);
+}
+.split:is(:hover, :focus-visible, .on)::after {
+  top: 0;
+  height: 100%;
 }
 .bay {
   display: flex;
@@ -1160,6 +1189,7 @@ main.detail:not(.wait) {
   max-height: 150px;
   aspect-ratio: var(--ratio);
   object-fit: contain;
+  object-position: left;
 }
 .shots span {
   font: 12px/20px var(--din);
@@ -1167,6 +1197,10 @@ main.detail:not(.wait) {
 }
 .shots button:hover span {
   color: var(--ink);
+}
+.said,
+.proof dd {
+  max-width: 52em;
 }
 .proof dl {
   margin-top: 12px;
@@ -1205,6 +1239,7 @@ main.detail:not(.wait) {
 }
 .verdict {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 14px;
 }
@@ -1688,6 +1723,28 @@ body:has(.detail) #toast {
   color: var(--soft);
 }
 
+/* 分隔线拖到一侧时，窄的那一栏按自己的宽度收紧 */
+@media (min-width: 1001px) {
+  .bay,
+  .log {
+    container-type: inline-size;
+  }
+}
+@container (max-width: 580px) {
+  .total {
+    display: none;
+  }
+}
+@container (max-width: 370px) {
+  .proof {
+    padding-left: 48px;
+  }
+  .proof dt {
+    position: static;
+    font-size: 12px;
+  }
+}
+
 /* 窄屏 */
 @media (max-width: 1000px) {
   :root {
@@ -1716,6 +1773,9 @@ body:has(.detail) #toast {
   main.detail:not(.wait) {
     display: block;
     height: auto;
+  }
+  .split {
+    display: none;
   }
   .bay {
     position: sticky;

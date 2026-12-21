@@ -320,6 +320,58 @@ function bindBay(t, resume) {
   paint();
 }
 
+// ---- 分隔线 ----------------------------------------------------------------
+/** 拖动调整画面与场记的宽度。按比例记在本机，双击还原；两边的下限写在样式里 */
+function bindSplit(view) {
+  const bar = $("#split");
+  const log = $(".log");
+  const share = () => (log.offsetWidth / view.clientWidth) * 100;
+  const set = (v) => {
+    if (v > 0) view.style.setProperty("--log", v + "%");
+    else view.style.removeProperty("--log");
+    bar.ariaValueNow = Math.round(100 - share());
+  };
+  const save = () => localStorage.setItem("fg-log", share().toFixed(2));
+  set(parseFloat(localStorage.getItem("fg-log")));
+  let grip = null;
+  // 不让分隔线拿走焦点，否则拖完再按方向键就不是移动画面了
+  bar.onmousedown = (e) => e.preventDefault();
+  bar.onpointerdown = (e) => {
+    if (e.button) return;
+    grip = log.getBoundingClientRect().left - e.clientX;
+    bar.setPointerCapture(e.pointerId);
+    bar.classList.add("on");
+  };
+  bar.onpointermove = (e) => {
+    if (grip == null) return;
+    const r = view.getBoundingClientRect();
+    set(Math.max(1, ((r.right - e.clientX - grip) / r.width) * 100));
+  };
+  bar.onpointerup = bar.onpointercancel = () => {
+    if (grip == null) return;
+    grip = null;
+    bar.classList.remove("on");
+    save();
+  };
+  bar.ondblclick = () => {
+    localStorage.removeItem("fg-log");
+    set();
+  };
+  bar.onkeydown = (e) => {
+    const to = {
+      ArrowLeft: share() + 2,
+      ArrowRight: share() - 2,
+      Home: 100,
+      End: 1,
+    }[e.key];
+    if (!to) return;
+    e.preventDefault();
+    e.stopPropagation();
+    set(to);
+    save();
+  };
+}
+
 // ---- 场记：疑点 ------------------------------------------------------------
 export const contextText = (r) =>
   r.advisory ? `警示引用，原为${r.originalLevel}风险，建议核实后排除` : r.context;
@@ -527,7 +579,9 @@ export function review(view, t, keep = false) {
   if (keep && old) return draw();
   cancelAnimationFrame(frame);
   view.innerHTML = `${bay(t, inField() ? from : null)}
+    <div class="split" id="split" role="separator" tabindex="0" aria-orientation="vertical" aria-label="画面与场记的宽度" title="拖动调整宽度，双击还原"></div>
     <section class="log" aria-label="场记" style="--ratio:${t.info.width}/${t.info.height}"><div id="tabs" role="group" aria-label="场记内容"></div><div id="feed" tabindex="-1"></div><div id="foot"></div></section>`;
+  bindSplit(view);
   const first = risk(chosen);
   const start = from ?? (first ? focusTime(first) : null);
   bindBay(t, start == null ? null : { time: start, paused: true });
