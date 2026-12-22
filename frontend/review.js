@@ -169,16 +169,19 @@ function wavePath(wave) {
     .join(" L");
   return `<svg viewBox="0 0 ${n - 1} 100" preserveAspectRatio="none" aria-hidden="true"><path d="M${top} L${bottom}Z"/></svg>`;
 }
+/** 合并的疑点按每一段画，其余就是它自己 */
+const parts = (r) => (r.segments?.length ? r.segments : [r]);
+const until = (r) => Math.max(...parts(r).map((p) => p.end));
 /** 时间重叠的疑点错行排列 */
 function pack(risks) {
   const ends = [];
   const lane = {};
   [...risks]
-    .sort((a, b) => a.start - b.start || b.end - a.end)
+    .sort((a, b) => a.start - b.start || until(b) - until(a))
     .forEach((r) => {
       let i = ends.findIndex((e) => e <= r.start);
       if (i < 0) i = ends.push(0) - 1;
-      ends[i] = r.end;
+      ends[i] = until(r);
       lane[r.id] = i;
     });
   return { lane, count: Math.max(1, ends.length) };
@@ -187,9 +190,10 @@ function riskLane(t) {
   const d = t.info.duration || 1;
   const { lane, count } = pack(t.risks);
   return `<div class="track" id="risklane" data-seek style="--rows:${count}">${t.risks
+    .flatMap((r) => parts(r).map((p) => [r, p]))
     .map(
-      (r) =>
-        `<button tabindex="-1" class="band ${LEVEL[r.level]}${r.decision === "排除风险" ? " out" : ""}${r.id === chosen ? " on" : ""}" data-act="locate" data-id="${r.id}" style="left:${(r.start / d) * 100}%;width:${(Math.max(r.end - r.start, 0) / d) * 100}%;--row:${lane[r.id]}" title="${esc(r.title)} ${cue(r.start, fpsOf(t))}" aria-label="${r.level}风险，${esc(r.title)}，${clock(r.start)}"></button>`,
+      ([r, p]) =>
+        `<button tabindex="-1" class="band ${LEVEL[r.level]}${r.decision === "排除风险" ? " out" : ""}${r.id === chosen ? " on" : ""}" data-act="locate" data-id="${r.id}"${p === r ? "" : ` data-at="${p.start}"`} style="left:${(p.start / d) * 100}%;width:${(Math.max(p.end - p.start, 0) / d) * 100}%;--row:${lane[r.id]}" title="${esc(r.title)} ${cue(p.start, fpsOf(t))}" aria-label="${r.level}风险，${esc(r.title)}，${clock(p.start)}"></button>`,
     )
     .join("")}</div>`;
 }
@@ -510,10 +514,12 @@ function checksPane(t) {
     `<div><dt>${k}</dt><dd>${v}</dd><span class="${bad ? "bad" : ""}">${verdict}</span></div>`;
   const num = (v, unit) => (v == null ? "未测出" : `<b>${v.toFixed(1)}</b> ${unit}`);
   const judge = (ok) => (ok == null ? "" : ok ? "达标" : "超标");
-  const found = (list, tol) =>
-    list.length
-      ? `<span class="ats">${list.map(([s, e]) => `<button class="at" data-act="jump" data-time="${s}">${cue(s, fps)} <small>${(e - s).toFixed(1)} 秒</small></button>`).join("")}</span>`
-      : `<small>${tol}</small>`;
+  const ats = (list) =>
+    `<span class="ats">${list.map(([s, e]) => `<button class="at" data-act="jump" data-time="${s}">${cue(s, fps)} <small>${(e - s).toFixed(1)} 秒</small></button>`).join("")}</span>`;
+  const found = (list, tol) => (list.length ? ats(list) : `<small>${tol}</small>`);
+  const still = q?.still?.length
+    ? `<details><summary>静止镜头 ${q.still.length} 处</summary>${ats(q.still)}</details>`
+    : "";
   return `${t.warnings.map((w) => `<p class="warn">${esc(w)}</p>`).join("")}
     ${
       q
@@ -522,7 +528,7 @@ function checksPane(t) {
       ${row("真峰值", num(q.truePeak, "dBTP") + scale(q.truePeak, -30, 0, -30, -2) + "<small>≤ −2</small>", judge(q.truePeakOk), q.truePeakOk === false)}
       ${row("响度范围", num(q.lra, "LU"))}
       ${row("静音", found(q.silence, "≥ 5 秒"), q.silence.length ? "" : "无")}</dl>
-      <h2>画面</h2><dl class="checks">${row("黑场", found(q.black, "≥ 1.5 秒"), q.black.length ? "" : "无")}${row("静帧", found(q.freeze, "≥ 2 秒"), q.freeze.length ? "" : "无")}</dl>`
+      <h2>画面</h2><dl class="checks">${row("黑场", found(q.black, "≥ 1.5 秒"), q.black.length ? "" : "无")}${row("静帧", found(q.freeze, "≥ 2 秒") + still, q.freeze.length ? "" : "无")}</dl>`
         : ""
     }
     ${a ? `<h2>AI 标识</h2>${aigc(t)}<p class="note">${AIGC_NOTE[a.status] || ""}</p>` : ""}
@@ -575,7 +581,7 @@ export function review(view, t, keep = false) {
       !inField() &&
       from != null &&
       rows
-        .filter((r) => r.start <= from && from < r.end)
+        .filter((r) => parts(r).some((p) => p.start <= from && from < p.end))
         .sort((a, b) => a.end - a.start - (b.end - b.start))[0];
     chosen = (here || rows.find((r) => r.decision === "待复核") || rows[0])?.id;
   }
@@ -650,14 +656,14 @@ function foot(t) {
   return `<i class="done" style="width:${n ? (d / n) * 100 : 0}%"></i><span class="tally" role="status">${t.escalated ? (waiting(t) ? "已提请复审，等其他审核员处理<br>" : esc(t.escalator || "审核员") + "提请复审<br>") : ""}${n ? `已核 <b>${d}</b>/${n}` : ""}</span>${last && last !== chosen && editable() ? btn("undo-last", "撤销<kbd>U</kbd>", "text", `title="撤销对“${esc(risk(last)?.title)}”的处置"`) : ""}<span class="gap"></span>
     ${editable() ? btn("mark", "标注<kbd>M</kbd>", "text") + (waiting(t) ? "" : btn("submit", "提交结论", "solid")) : ""}`;
 }
-function locate(id, play = false) {
+function locate(id, play = false, at = null) {
   const r = risk(id);
   if (!r) return;
   tab = "risks";
   chosen = id;
   if (!listed().some((x) => x.id === id)) only = "";
   draw();
-  jump(focusTime(r), play);
+  jump(at ?? focusTime(r), play);
   $("#r" + id)?.scrollIntoView({ block: "nearest" });
 }
 function step(d) {
@@ -829,7 +835,7 @@ export async function reviewAction(a, b, route) {
     case "jump":
       return jump(+b.dataset.time);
     case "locate":
-      return locate(b.dataset.id);
+      return locate(b.dataset.id, false, b.dataset.at ? +b.dataset.at : null);
     case "report-jump":
       $("#modal").close();
       return locate(b.dataset.id);

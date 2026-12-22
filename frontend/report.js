@@ -60,6 +60,7 @@ export function report(t) {
     `画面约每 ${(info.duration / Math.max(1, info.frames)).toFixed(1)} 秒抽一帧`,
     info.extraTimes?.length ? `动作变化处补 ${info.extraTimes.length} 帧` : "",
     info.slates?.length ? `${info.slates.length} 段暗场或静帧按黑底图文合并` : "",
+    q?.still?.length ? `${q.still.length} 处静止镜头不算静帧` : "",
   ]
     .filter(Boolean)
     .join("，");
