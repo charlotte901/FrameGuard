@@ -166,11 +166,10 @@ function stateOf(t) {
   if (t.report)
     return `<span class="state">${t.report.decision === "复核通过" ? "通过" : "退回"}</span>`;
   const left = t.total - t.done;
-  const name = t.escalated ? "待复审" : "待核";
+  const count = left ? `<b>${left}</b>` : "";
+  if (t.escalated) return `<span class="state">待复审${count}</span>`;
   if (!t.total) return '<span class="state">无疑点</span>';
-  return left
-    ? `<span class="state">${name}<b>${left}</b></span>`
-    : '<span class="state">待结论</span>';
+  return `<span class="state">${left ? "待核" + count : "待结论"}</span>`;
 }
 /** 时间带：整条线是片长，疑点画在真实位置，越高越严重；初筛时同一条线显示进度 */
 function strip(t) {
