@@ -46,6 +46,47 @@ class FieldTests(unittest.TestCase):
     def test_high_priority_not_grouped(self):
         self.assertFalse(field.group_slates([self.row | dict(level="高")], self.slate))
 
+    def moving(self, seconds):
+        """整幅都在变的画面，4 Hz。"""
+        rng = np.random.default_rng(1)
+        return rng.integers(0, 255, (seconds * 4, 108, 192), np.uint8)
+
+    def test_static_camera_is_not_freeze(self):
+        # 固定机位：只有角上一小块在走，整幅平均几乎不变
+        shot = np.full((40, 108, 192), 90, np.uint8)
+        for i in range(40):
+            shot[i, 6:12, 6 + i % 4 * 6 : 12 + i % 4 * 6] = 200
+        freeze, still = field.stuck(shot, [[0, 4], [4.2, 10]])
+        self.assertEqual((freeze, still), ([], [[0, 10]]))
+
+    def test_freeze_found_inside_static_shot(self):
+        shot = np.full((40, 108, 192), 90, np.uint8)
+        for i in range(40):
+            x = 6 + (12 if 12 <= i <= 28 else i) % 5 * 6  # 3 至 7 秒停住
+            shot[i, 6:12, x : x + 6] = 200
+        freeze, still = field.stuck(shot, [[0, 10]])
+        self.assertEqual(still, [])
+        self.assertEqual(len(freeze), 1)
+        self.assertAlmostEqual(freeze[0][0], 3, delta=0.3)
+        self.assertAlmostEqual(freeze[0][1], 7.25, delta=0.3)
+
+    def test_freeze_after_motion(self):
+        gray = np.concatenate([self.moving(3), np.repeat(self.moving(1)[:1], 16, axis=0)])
+        self.assertEqual(field.stuck(gray, [[3, 7]]), ([[3, 7]], []))
+
+    def test_freezes_grouped(self):
+        row = dict(title="疑似冻结帧", ruleId="11", dimension="技术质检", level="低")
+        hits = [row | dict(start=9, end=12, level="中"), row | dict(start=1, end=4), self.row]
+        field.group_freezes(hits)
+        self.assertEqual(len(hits), 2)
+        self.assertEqual([x["start"] for x in hits[-1]["segments"]], [1, 9])
+        self.assertEqual((hits[-1]["start"], hits[-1]["level"]), (1, "中"))
+        self.assertIn("共 2 段", hits[-1]["evidence"])
+        # 只有一处时保持原样；自定义规则不受影响
+        alone = [row | dict(start=1, end=4), row | dict(start=5, end=8, dimension="其他待核查")]
+        field.group_freezes(alone)
+        self.assertEqual(len(alone), 2)
+
     def test_motion_not_in_static(self):
         self.assertEqual(field.peaks(self.slate), [])
 

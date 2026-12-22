@@ -127,7 +127,7 @@ BUILTINS = [
         "11",
         "疑似冻结帧",
         "低",
-        "画面静止 ≥ 2 秒（已排除黑场）",
+        "画面每一处都停住 ≥ 2 秒（已排除黑场和静止镜头）",
         "确认是否为有意的定格画面，排除信号中断或编码故障。",
         "freeze",
     ),
@@ -539,7 +539,15 @@ def detect(texts, log, active, duration, aigc=None):
                 add(a, b, "画面", "检测到连续黑场约 %.1f 秒" % (b - a))
         elif check == "freeze":
             for a, b in qc["freeze"]:
-                add(a, b, "画面", "画面静止约 %.1f 秒" % (b - a))
+                # 画面停住又没有声音，更像信号中断，提高一级。整片无声的素材不适用。
+                mute = any(
+                    min(b, y) - max(a, x) >= (b - a) / 2
+                    for x, y in qc["silence"]
+                    if y - x < duration * 0.95
+                )
+                add(a, b, "画面", "画面停住约 %.1f 秒%s" % (b - a, "，同时没有声音" if mute else ""))
+                if mute and hits and hits[-1]["level"] == "低":
+                    hits[-1]["level"] = "中"
         elif check == "silence":
             for a, b in qc["silence"]:
                 add(a, b, "音频", "连续静音约 %.1f 秒" % (b - a))
@@ -1039,6 +1047,9 @@ def analyze(folder, task, progress):
         except (ValueError, OSError, subprocess.TimeoutExpired):
             warnings.append("画面变化检测未完成，请人工核对快速动作和暗画面。")
             info["incomplete"]=True
+    if gray is not None:
+        # 滤镜只看整幅平均，这里排除局部仍在变化的静止镜头。
+        qc["freeze"], qc["still"] = field.stuck(gray, qc["freeze"])
     info["extraTimes"]=[round((a+b)/2,3) for a,b,_,_ in supplemental]
     info["introCue"]=field.intro(texts) if task["kind"] in field.NEWS else False
     if mode == "cloud":
@@ -1102,6 +1113,7 @@ def analyze(folder, task, progress):
     field.guard_visual(hits,gray)
     if gray is not None:
         info["slates"]=field.group_slates(local,gray)
+    field.group_freezes(local)
     hits.extend(local)
     return dict(info=info, texts=texts, risks=consolidate(field.merge_scenes(hits)), warnings=warnings)
 

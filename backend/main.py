@@ -607,13 +607,14 @@ def listing():
             # 片单按真实位置画出每个疑点：[开始, 结束, 等级, 是否已处置, 是否技术项]
             marks=[
                 [
-                    r["start"],
-                    r["end"],
+                    p["start"],
+                    p["end"],
                     r["level"],
                     r["decision"] != "待复核",
                     r.get("dimension") == "技术质检",
                 ]
                 for r in t["risks"]
+                for p in r.get("segments") or [r]  # 合并的疑点按每一段画
             ],
         )
         for t in sorted(tasks, key=lambda t: t["created"], reverse=True)

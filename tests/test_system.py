@@ -145,6 +145,12 @@ class Rules(unittest.TestCase):
         titles = [h["title"] for h in e.detect([], qc, e.rules(), 15)]
         for name in ["疑似黑场", "疑似冻结帧", "长时静音", "响度不符合标准", "真峰值超标"]:
             self.assertIn(name, titles)
+        # 静帧与静音重合时更像信号中断，提高一级；整片无声的素材不提级
+        level = lambda q, d: next(h for h in e.detect([], q, e.rules(), d) if h["title"] == "疑似冻结帧")
+        self.assertEqual(level(qc, 15)["level"], "中")
+        self.assertIn("没有声音", level(qc, 15)["evidence"])
+        self.assertEqual(level(qc | dict(silence=[[0, 15]]), 15)["level"], "低")
+        self.assertEqual(level(qc | dict(silence=[]), 15)["level"], "低")
         quiet = e.measure("Summary:\n I: -70.0 LUFS\n Peak: -inf dBFS", 5)
         self.assertIsNone(quiet["loudnessOk"])
 
@@ -178,6 +184,7 @@ class Rules(unittest.TestCase):
         self.assertEqual((info["mode"], info["aiBatches"]), ("local", 0))
         self.assertFalse(info["qc"]["loudnessOk"])
         self.assertEqual(info["aigc"]["status"], "缺少显式标识")
+        self.assertEqual((len(info["qc"]["freeze"]), info["qc"]["still"]), (1, []))
         titles = {r["title"] for r in result["risks"]}
         expected = {
             "响度不符合标准", "AIGC 显式标识缺失", "绝对化表述", "疑似黑场",

@@ -47,6 +47,73 @@ def card(frame):
     )
 
 
+CELL = 6
+STIR = 3.0  # 一格的平均亮度变化超过它，就算这一格在动
+
+
+def cells(diff):
+    """按 6×6 小格求平均绝对差。整幅平均会抹掉时间码、行人这类小变化。"""
+    d = np.abs(diff)
+    return d.reshape(-1, 108 // CELL, CELL, 192 // CELL, CELL).mean(axis=(2, 4))
+
+
+def stuck(gray, spans):
+    """把滤镜测到的静止区间分成两类：每一格都停住的，和只有整幅平均不动的静止镜头。
+
+    固定机位的监控、空镜里总有局部在动，不该当成信号卡住。相邻区间常被关键帧切断，
+    先接起来，再找连续约 2 秒每一格都不动的片段，这样混在静止镜头里的真卡顿也能找出来。
+    """
+    joined = []
+    for a, b in spans:
+        if joined and a - joined[-1][1] <= 0.5:
+            joined[-1][1] = b
+        else:
+            joined.append([a, b])
+    freeze, still = [], []
+    for a, b in joined:
+        i = max(0, int(a * RATE))
+        clip = gray[i : int(b * RATE) + 1].astype(np.int16)
+        found, k = [], 0
+        while k < len(clip) - 1:
+            moved = cells(clip[k + 1 :] - clip[k]).max(axis=(1, 2)) > STIR
+            n = k + 1 + (int(moved.argmax()) if moved.any() else len(moved))
+            if n - k >= 2 * RATE:
+                x, y = round(max(a, (i + k) / RATE), 3), round(min(b, (i + n) / RATE), 3)
+                if found and x - found[-1][1] <= 1 / RATE:  # 关键帧造成的一次轻微跳变
+                    found[-1][1] = y
+                else:
+                    found.append([x, y])
+                k = n
+            else:
+                k += 1
+        if found:
+            freeze += found
+        else:
+            still.append([a, b])
+    return freeze, still
+
+
+def group_freezes(hits):
+    """同一条片里的多处静帧通常是同一个原因，合成一条逐段回看。"""
+    rows = sorted((h for h in hits if h.get("ruleId") == "11" and h.get("dimension") == "技术质检"), key=lambda h: h["start"])
+    if len(rows) < 2:
+        return
+    total = sum(h["end"] - h["start"] for h in rows)
+    for h in rows:
+        hits.remove(h)
+    hits.append(
+        {
+            **min(rows, key=lambda h: "高中低".index(h["level"])),
+            "start": rows[0]["start"],
+            "end": rows[0]["end"],
+            "segments": [
+                dict(start=h["start"], end=h["end"], title=h["title"], ruleId="11") for h in rows
+            ],
+            "evidence": f"共 {len(rows)} 段画面停住，合计约 {total:.1f} 秒。",
+        }
+    )
+
+
 def group_slates(hits, gray):
     """Group dark text candidates, retain each original detection and a review requirement."""
     group = []
